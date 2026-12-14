@@ -1735,6 +1735,7 @@ static int zstd_static_handler(request_rec *r) {
     r->filename = path;
     r->finfo = finfo;
     r->content_encoding = "zstd";
+    apr_table_setn(r->headers_out, "X-Encoding", "zstd-static");
     return DECLINED;
 }
 

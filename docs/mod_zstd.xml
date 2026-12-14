@@ -32,51 +32,490 @@ client.</description>
 <identifier>zstd_module</identifier>
 
 <summary>
-     <p>The <module>mod_zstd</module> module provides
-    the <code>COMPRESS_ZSTD</code> output filter that allows output from
-    your server to be compressed before being sent to the client over
-    the network.</p>
+    <p>The <module>mod_zstd</module> module provides
+    the <code>ZSTD_COMPRESS</code> output filter that allows output from
+    your server to be compressed with Zstandard before being sent to the
+    client over the network. For clients that hold the site's dictionary
+    it compresses with dcz, which <rfc>9842</rfc> defines, instead. With
+    <directive module="mod_zstd">ZstdStatic</directive> it also sends
+    precompressed <code>.zst</code> files.</p>
+
+    <p>At startup <module>mod_zstd</module> compares the loaded libzstd
+    with the <code>zstd.h</code> it was built with. Another major or minor
+    version stops httpd with "AH30321: mod_zstd was built with libzstd
+    1.5.7 and cannot use the loaded libzstd 1.6.0, rebuild the module".
+    Another patch release passes.</p>
 </summary>
 
 <seealso><a href="../filter.html">Filters</a></seealso>
+<seealso><module>mod_filter</module></seealso>
+<seealso><module>mod_deflate</module></seealso>
+<seealso><module>mod_brotli</module></seealso>
 
 <section id="supportedencodings"><title>Supported Encodings</title>
-  <p>The <code>Zstandard </code> encoding is the only one supported to ensure complete compatibility
-  with old browser implementations.<br>
-  ZstdCompressionLevel️ > 19 actually fail on Browser (Chrome, Firefox)
-  </p>
+  <p>The module supports the <code>zstd</code> encoding and, where a
+  server has a dictionary, the <code>dcz</code> encoding. Levels 20 to 22
+  keep level 19's 8 MiB window, which Chrome and Firefox accept, so
+  browsers can decode every level.</p>
 </section>
 
 <section id="recommended"><title>Sample Configurations</title>
-    <p>This is a simple configuration that compresses common text-based content types.</p>
+    <p>This is a simple configuration that compresses common text-based
+    content types.</p>
 
     <example><title>Compress only a few types</title>
     <highlight language="config">
-AddOutputFilterByType ZSTD_COMPRESStext/html text/plain text/xml text/php text/css text/js text/javascript text/javascript-x application/x-javascript
+AddOutputFilterByType ZSTD_COMPRESS text/html text/plain text/xml text/php text/css text/js text/javascript text/javascript-x application/x-javascript
     </highlight>
     </example>
 
+    <p>With <directive module="mod_filter">FilterDeclare</directive> and
+    <directive module="mod_filter">FilterProvider</directive>, mod_filter
+    runs the filter only after a
+    <directive module="mod_filter">FilterChain</directive> line names
+    it.</p>
+
+    <example><title>The same with FilterProvider</title>
+    <highlight language="config">
+FilterDeclare COMPRESS_ZSTD CONTENT_SET
+FilterProvider COMPRESS_ZSTD ZSTD_COMPRESS "%{CONTENT_TYPE} =~ m#^text/#"
+FilterChain COMPRESS_ZSTD
+    </highlight>
+    </example>
+</section>
+
+<section id="order"><title>Accept-Encoding and filter order</title>
+    <p><module>mod_zstd</module> reads every Accept-Encoding line of a
+    request and its q values, as <rfc section="12.5.3">9110</rfc> defines
+    them. It compresses when the client gives zstd a q above 0 and gives
+    none of br, gzip and x-gzip a higher q. A tie goes to zstd, and a
+    malformed element counts as q=0. Like the nginx module,
+    <module>mod_zstd</module> ignores <code>*</code>, so
+    <code>Accept-Encoding: *</code> gets an uncompressed response.</p>
+
+    <p>When br or gzip has the higher q, <module>mod_zstd</module> leaves
+    the response uncompressed for the next filter. <module>mod_brotli</module>
+    or <module>mod_deflate</module> can then answer with br or gzip, but
+    only if they come after <module>mod_zstd</module> in the filter chain.
+    Neither of them compares q values with zstd's, so placed first they
+    take <code>br, zstd</code> and <code>gzip, zstd</code>. Name
+    <code>ZSTD_COMPRESS</code> first:</p>
+
+    <example><title>zstd, br and gzip</title>
+    <highlight language="config">
+AddOutputFilterByType ZSTD_COMPRESS;BROTLI_COMPRESS;DEFLATE text/html text/plain text/css text/javascript application/javascript application/json
+    </highlight>
+    </example>
+
+    <p>With this line <code>br, zstd</code> and <code>gzip, zstd</code> get
+    zstd, <code>br;q=1, zstd;q=0.5</code> gets br, and
+    <code>gzip;q=1, zstd;q=0.5</code> gets gzip.</p>
+</section>
+
+<section id="responses"><title>Which responses get compressed</title>
+    <p><module>mod_zstd</module> compresses a response when all of these
+    hold:</p>
+    <ul>
+      <li>It answers the client's own request, not a subrequest such as an
+      SSI include.</li>
+      <li>Its status is not 204, and it has no Content-Range.</li>
+      <li>The <code>no-zstd</code> environment variable is not set.</li>
+      <li>It has no Content-Encoding yet, or only identity, as a CGI script
+      may send. <module>mod_zstd</module> replaces an identity
+      coding.</li>
+      <li>It is at least <directive module="mod_zstd">ZstdMinLength</directive>
+      long, when it has a Content-Length.</li>
+      <li>The client accepts zstd.</li>
+    </ul>
+
+    <p>A compressed response loses Content-Length, Content-MD5 and
+    Accept-Ranges, and <directive module="mod_zstd">ZstdAlterETag</directive>
+    decides its ETag. A Range request gets the whole compressed body with
+    status 200. A HEAD response gets the Content-Encoding, Vary and ETag of
+    the GET, and no Content-Length. A response that passes every check but
+    the last carries <code>Vary: Accept-Encoding</code>, whether this client
+    gets zstd or not. When libzstd cannot set up a response's compression,
+    <module>mod_zstd</module> logs why and sends the response
+    uncompressed.</p>
+
+    <p><module>mod_zstd</module> hands the response's Content-Length to
+    libzstd, which then sizes its window and tables for the body and writes
+    the size into the frame header. A body that turns out shorter or longer
+    than its Content-Length fails the response with "AH30317: Response body
+    is shorter than its Content-Length of 100000". If part of the response
+    has gone out, the client sees it end early. Over HTTP/1.1 httpd closes
+    the connection without the final chunk, and over HTTP/2 it resets the
+    stream. If nothing has gone out yet, as when a CGI script wrote its
+    whole body at once and the body is too long, the client gets a complete
+    502 error page instead. <module>mod_cache</module> stores neither. A
+    handler or an application that sends a wrong Content-Length fails this
+    way, and so does a filter that runs before <module>mod_zstd</module>
+    and changes the body but keeps Content-Length.</p>
+
+    <p>zstd responses use one libzstd worker thread per CPU, and the
+    startup line gives the number as <code>wk:</code>. dcz responses use
+    none.</p>
+
+    <note><title>mod_filter and 304 responses</title>
+    <p><directive module="mod_filter">AddOutputFilterByType</directive> and
+    <directive module="mod_filter">FilterProvider</directive> both go
+    through <module>mod_filter</module>, which passes only responses with
+    status 200 to its filters. A 304 then goes out with the file's plain
+    ETag, where the 200 had the <code>-zstd</code> one, and without Vary.
+    The <code>filter-errordocs</code> environment variable makes
+    <module>mod_filter</module> pass every status. The 304 then gets the
+    <code>-zstd</code> ETag and Vary like the 200, and error pages get
+    compressed too.
+    <directive module="core">SetOutputFilter</directive> does not use
+    <module>mod_filter</module>.</p>
+
+    <p>No <directive module="mod_filter">FilterProtocol</directive> line
+    is needed. <code>change=yes</code> for the <code>ZSTD_COMPRESS</code>
+    provider makes <module>mod_filter</module> remove ETag and
+    Content-Length from every response the provider matches, before
+    <module>mod_zstd</module> sees it. Those responses then have no ETag,
+    and <directive module="mod_zstd">ZstdMinLength</directive> never
+    applies. <code>byteranges=no</code> there adds
+    <code>Accept-Ranges: none</code> only to a response
+    <module>mod_zstd</module> leaves uncompressed, and a compressed
+    response carries no Accept-Ranges header. Range requests for
+    uncompressed responses still get 206.</p>
+    </note>
+</section>
+
+<section id="static"><title>Precompressed files</title>
+    <p><code>ZstdStatic On</code> sends <code>FILE.zst</code> for a request
+    that maps to <code>FILE</code> when the client accepts zstd. Make the
+    <code>.zst</code> with <code>zstd -19 -k FILE</code>.</p>
+
+    <example><title>Precompressed assets</title>
+    <highlight language="config">
+&lt;Location "/assets/"&gt;
+  ZstdStatic On
+&lt;/Location&gt;
+    </highlight>
+    </example>
+
+    <p>The response has the Content-Type of <code>FILE</code> and
+    <code>Content-Encoding: zstd</code>. Content-Length, Last-Modified and
+    the ETag come from the <code>.zst</code>, and ranges and conditional
+    requests apply to its bytes. In <code>On</code> mode the response for
+    <code>FILE</code> carries <code>Vary: Accept-Encoding</code> whenever
+    the <code>.zst</code> exists and passes its checks, and so does an
+    error response such as the 404 for a missing <code>FILE</code>.</p>
+
+    <p>The access checks of <code>FILE</code>, which httpd has run for the
+    request, cover the <code>.zst</code>. Require and authentication in a
+    <code>&lt;Files "*.zst"&gt;</code> section do not apply, so
+    <code>Require all denied</code> there stops direct downloads of the
+    <code>.zst</code> files while <directive>ZstdStatic</directive> still
+    sends them. The <code>.zst</code> must be a readable regular file. A
+    symlink counts where the Options of <code>FILE</code> would let httpd
+    follow it in a request for the <code>.zst</code>.
+    <code>FollowSymLinks</code> follows any symlink, and
+    <code>SymLinksIfOwnerMatch</code>, even next to
+    <code>FollowSymLinks</code>, only one whose target has the symlink's
+    owner. Otherwise <code>FILE</code> goes out, and
+    <module>mod_zstd</module> says why only at LogLevel debug.
+    <module>mod_zstd</module> takes <code>FollowSymLinks</code> and
+    <code>SymLinksIfOwnerMatch</code> from the merged per-directory config
+    of <code>FILE</code>, so an <directive module="core">Options</directive>
+    line in <directive module="core" type="section">Files</directive>,
+    <directive module="core" type="section">Location</directive>,
+    <directive module="core" type="section">DirectoryMatch</directive>,
+    <directive module="core" type="section">Directory</directive> with
+    <code>~</code> or <directive module="core" type="section">If</directive>
+    counts for a <code>.zst</code> symlink, while core ignores those
+    sections for symlinks.</p>
+
+    <p>The zstd CLI gives the <code>.zst</code> the modification time of
+    <code>FILE</code>. With <code>FileETag MTime</code> alone both then have
+    the same ETag, and a cache that revalidates its zstd copy for a client
+    without zstd gets a 304. The default, <code>FileETag MTime Size</code>,
+    keeps them apart.</p>
+
+    <p><code>INCLUDES</code>, <code>SUBSTITUTE</code> and
+    <module>mod_sed</module> do not check Content-Encoding. Where one of
+    them applies to <code>FILE</code>, by type or by extension, it runs on
+    the compressed bytes of the <code>.zst</code>. <module>mod_sed</module>
+    appends a newline to every <code>.zst</code>, and no client can decode
+    the result. <code>INCLUDES</code> and <code>SUBSTITUTE</code> change
+    the bytes wherever their pattern appears, which breaks the
+    <code>.zst</code>. Leave <directive>ZstdStatic</directive> off where
+    these filters run.</p>
+</section>
+
+<section id="dcz"><title>Dictionary compression (dcz)</title>
+    <p>dcz lets a browser fetch a dictionary from a site once and then
+    receive later responses compressed against it. The dictionary is a file
+    made from the site's own public content, such as its page template and
+    shared CSS and JavaScript. Browsers send dcz only over HTTPS and only
+    once they hold a dictionary from the site.</p>
+
+    <example><title>dcz for every server</title>
+    <highlight language="config">
+AddOutputFilterByType ZSTD_COMPRESS text/html text/plain text/css text/javascript application/javascript application/json
+ZstdDczDictionary conf/dcz/current.dict
+    </highlight>
+    </example>
+
+    <note type="warning"><title>Shared caches</title>
+    <p>A shared cache or CDN in front of httpd must key on
+    Available-Dictionary, or <directive module="mod_zstd">ZstdDcz</directive>
+    must be <code>Off</code> behind it. A cache that keys only on
+    Accept-Encoding can give a dcz response to a client that does not hold
+    the dictionary, and that client cannot decode it.</p>
+    </note>
+
+    <p>Every server with a dictionary answers GET and HEAD for
+    <directive module="mod_zstd">ZstdDczDictionaryURI</directive> with it,
+    as <code>application/octet-stream</code> with
+    <code>Use-As-Dictionary: match="/*"</code> and
+    <code>Cache-Control: public, max-age=31536000</code>. It sends the
+    <code>.br</code> copy to clients that accept br with a q above 0 and not
+    below zstd's, a zstd copy made at level 12 to clients that accept zstd,
+    and the raw bytes to others. Each form has its own strong ETag.
+    <module>mod_zstd</module> answers in its quick handler, before
+    URI translation and the access checks, so
+    <directive module="mod_proxy">ProxyPass</directive>,
+    <directive module="mod_rewrite">RewriteRule</directive>,
+    <directive module="mod_authz_core">Require</directive>,
+    <module>mod_expires</module>, output filters and
+    <directive module="mod_headers">Header</directive> lines without
+    <code>early</code> do not apply to it. A <code>Header</code> line with
+    <code>early</code> in the server config or a virtual host does.
+    <code>Header always set Cache-Control ... early</code> gives the
+    dictionary a second Cache-Control header. An early line without
+    <code>always</code> that sets Cache-Control is overwritten by the
+    dictionary's own.
+    Anyone can fetch the dictionary, so build it only from public content.
+    Subrequests and internal redirects to the URI go the normal way, and
+    the path must match exactly as the client sent it.</p>
+
+    <p>Where dcz applies, every response with status 200 that passes
+    through <code>ZSTD_COMPRESS</code> carries an offer such as
+    <code>Link: &lt;/zstd-dcz-dictionary?h=5b1f0c2e9a7d4e83&gt;;
+    rel="compression-dictionary"</code>, compressed or not. A client then
+    gets <code>Content-Encoding: dcz</code> when the response passes the
+    checks above apart from the client's q for zstd, when Accept-Encoding
+    gives dcz a q above 0 and not below zstd's, when exactly one
+    Available-Dictionary field holds the dictionary's SHA-256, and when the
+    request passes the cross-origin check of
+    <rfc section="9.3.3">9842</rfc>. Sec-Fetch-Site, Sec-Fetch-Mode and
+    Origin may each appear at most once. The body is a 40-byte header with
+    the SHA-256, then a zstd frame made with the dictionary at the server's
+    level, with a checksum. Its ETag gets <code>-dcz</code>. Vary names
+    Accept-Encoding and Available-Dictionary wherever dcz applies.</p>
+
+    <p><module>mod_zstd</module> reads Access-Control-Allow-Origin as the
+    handler, a CGI script or a proxied server set it.
+    <module>mod_headers</module> adds its headers after
+    <module>mod_zstd</module> has decided, so with
+    <directive module="mod_headers">Header</directive> a cross-site CORS
+    request gets zstd, unless the line has <code>early</code>, which takes
+    effect only in the server config and virtual hosts.</p>
+
+    <example><title>Access-Control-Allow-Origin for dcz</title>
+    <highlight language="config">
+Header set Access-Control-Allow-Origin "*" early
+    </highlight>
+    </example>
+
+    <p><module>mod_zstd</module> has no SHA-256 code and takes the hash
+    from the file name, which must contain exactly one run of 64 hex
+    digits. When the configured name has none, it follows symlinks and
+    takes the run from the target's name, so a symlink such as
+    <code>current.dict</code> pointing at <code>site-HASH.dict</code> can
+    be swapped with a graceful restart. Windows builds do not follow
+    symlinks. A file <code>site-HASH.dict.br</code> next to the target, as
+    <code>brotli -q 11 -w 24 -k</code> makes it, becomes the br copy. A
+    dictionary from <code>zstd --train</code> works, since
+    <module>mod_zstd</module> loads every dictionary as raw content.</p>
+
+    <example><title>Put a new site.dict in place</title>
+    <highlight language="sh">
+d=/usr/local/apache2/conf/dcz
+h=$(sha256sum "$d/site.dict" | cut -d' ' -f1)
+mv "$d/site.dict" "$d/site-$h.dict"
+brotli -q 11 -w 24 -k "$d/site-$h.dict"
+ln -sfn "site-$h.dict" "$d/current.dict"
+apachectl -t &amp;&amp; apachectl -k graceful
+    </highlight>
+    </example>
+
+    <p>The file must be a regular file of at most 100 MiB and not empty.
+    <module>mod_zstd</module> checks that when httpd reads the directive,
+    so a bad file is a syntax error at its line, even where
+    <directive module="mod_zstd">ZstdDcz</directive> is <code>Off</code>.
+    It reads the file only when a server that names it serves dcz. A file
+    that changes after its check and then fails to read stops the start,
+    restart or <code>apachectl -t</code> with AH30343, which gives the
+    config file and line of the directive. <code>apachectl -t</code> only
+    reads the file. A start also makes the zstd copy and builds one
+    prepared dictionary, a CDict, per file and level in the parent process,
+    and requests wait until it is done. A CDict
+    for an 8 MiB file takes 2.1 MB at level 3, 67 MB at level 15 and 84 MB
+    at level 19, and a start with it took 0.7 s, 4.4 s and 4.6 s in one
+    test. A notice line, AH30329, gives each file's size, SHA-256 and CDict
+    memory. A graceful or SIGHUP restart keeps the file, its copies and its
+    CDicts while the file, its <code>.br</code> and the level stay the same.
+    On Windows, mpm_winnt builds every CDict again in the child process that
+    serves requests, at startup and at each restart, so the CDicts take
+    twice the memory and the restart times hold on Unix only.</p>
+
+    <p>After an upgrade of libzstd or <module>mod_zstd</module>, stop and
+    start httpd. A graceful restart reads the dictionaries again, but the
+    data of the old build stays allocated until httpd stops. A build from
+    source that changes neither MOD_ZSTD_VERSION nor ZSTD_DCZ_KEEP_LAYOUT
+    reuses what the old one kept.</p>
 </section>
 
 <directivesynopsis>
+<name>ZstdAlterETag</name>
+<description>How the ETag of a compressed response changes</description>
+<syntax>ZstdAlterETag AddSuffix|NoChange|Remove</syntax>
+<default>ZstdAlterETag AddSuffix</default>
+<contextlist><context>server config</context><context>virtual host</context>
+</contextlist>
+
+<usage>
+    <p>The <directive>ZstdAlterETag</directive> directive specifies how
+    the ETag of a compressed response changes.</p>
+    <dl>
+    <dt>AddSuffix</dt>
+    <dd>Append <code>-zstd</code>, or <code>-dcz</code> for a dcz response,
+    inside the quotes, so <code>"4e20-62a99ba0c6000"</code> becomes
+    <code>"4e20-62a99ba0c6000-zstd"</code>.</dd>
+    <dt>NoChange</dt>
+    <dd>Keep the ETag, which then names two different bodies.</dd>
+    <dt>Remove</dt>
+    <dd>Drop the ETag.</dd>
+    </dl>
+    <p>httpd never answers If-None-Match with a suffixed ETag with a 304.
+    This is httpd bug 45023, and <module>mod_deflate</module> has it
+    too.</p>
+</usage>
+</directivesynopsis>
+
+<directivesynopsis>
 <name>ZstdCompressionLevel</name>
-<description>CompressionLevel for zstd from 0 to 22</description>
-<syntax>ZstdCompressionLevel <var>value</var></syntax>
+<description>Compression level for zstd and dcz</description>
+<syntax>ZstdCompressionLevel <var>level</var></syntax>
 <default>ZstdCompressionLevel 15</default>
 <contextlist><context>server config</context><context>virtual host</context>
 </contextlist>
 
 <usage>
-    <p>The <directive>ZstdCompressionLevel</directive> directive specifies
-    the level of compression
-  </p>
+    <p>The <directive>ZstdCompressionLevel</directive> directive sets the
+    level for zstd and dcz responses. The range comes from libzstd and is
+    -131072 to 22 with libzstd 1.5. httpd refuses a level outside it and
+    anything that is not an integer, such as <code>3x</code>. Negative
+    levels are faster than level 1
+    and compress less, and 0 means libzstd's default, level 3. Levels 20 to
+    22 search harder than 19 but keep its 8 MiB window and its table
+    sizes, because Chrome and Firefox refuse larger windows.</p>
+    <p>A virtual host without this directive takes the main server's
+    level.</p>
+</usage>
+</directivesynopsis>
+
+<directivesynopsis>
+<name>ZstdDcz</name>
+<description>Use the dcz dictionary</description>
+<syntax>ZstdDcz On|Off</syntax>
+<default>ZstdDcz On</default>
+<contextlist><context>server config</context><context>virtual host</context>
+<context>directory</context></contextlist>
+
+<usage>
+    <p>The <directive>ZstdDcz</directive> directive turns dcz on or off
+    where a server has a
+    <directive module="mod_zstd">ZstdDczDictionary</directive>.
+    <code>Off</code> in the server config or a virtual host, outside any
+    section, stops that server from serving the dictionary, and
+    <module>mod_zstd</module> builds no CDict for it. <code>Off</code> in a
+    <directive module="core" type="section">Directory</directive>,
+    <directive module="core" type="section">Location</directive> or
+    <directive module="core" type="section">Files</directive> section stops
+    dcz and the offer there, while the server still serves the dictionary.
+    <code>On</code> in a section of a server that does not serve the
+    dictionary does nothing. With <code>Off</code> in every server that
+    names a file, <module>mod_zstd</module> checks the file but never reads
+    it.</p>
+</usage>
+</directivesynopsis>
+
+<directivesynopsis>
+<name>ZstdDczDictionary</name>
+<description>The dcz dictionary file</description>
+<syntax>ZstdDczDictionary <var>file-path</var></syntax>
+<contextlist><context>server config</context><context>virtual host</context>
+</contextlist>
+
+<usage>
+    <p>The <directive>ZstdDczDictionary</directive> directive sets the
+    dictionary file for dcz. A relative path starts at
+    <directive module="core">ServerRoot</directive>. The name must contain
+    the file's SHA-256 as exactly one run of 64 hex digits, in any case,
+    and only the last part of the path counts. When the configured name has
+    no such run, <module>mod_zstd</module> follows symlinks, except on
+    Windows, and the target's name must hold it. httpd refuses a name with
+    no run or more than one, and a file or <code>.br</code> that is not a
+    regular file, is empty or is larger than 100 MiB, even where
+    <directive module="mod_zstd">ZstdDcz</directive> is <code>Off</code>.
+    It cannot tell whether the run is the right hash. If it is not, clients
+    never get dcz.</p>
+    <p>A virtual host without this directive takes the main server's file.
+    Without any, there is no dcz. The directive can appear only once per
+    server.</p>
+</usage>
+</directivesynopsis>
+
+<directivesynopsis>
+<name>ZstdDczDictionaryURI</name>
+<description>The path at which a server serves its dcz dictionary</description>
+<syntax>ZstdDczDictionaryURI <var>URL-path</var></syntax>
+<default>ZstdDczDictionaryURI /zstd-dcz-dictionary</default>
+<contextlist><context>server config</context><context>virtual host</context>
+</contextlist>
+
+<usage>
+    <p>The <directive>ZstdDczDictionaryURI</directive> directive sets the
+    path at which a server with a dictionary serves it. The path must start
+    with <code>/</code>, cannot be <code>/</code> alone, and may hold only
+    letters, digits, <code>/</code> and the characters
+    <code>-._~!$&amp;'()*+,;=:@</code>. It must also be normalized, with no
+    <code>//</code>, <code>/./</code> or <code>/../</code>, and no
+    <code>/.</code> or <code>/..</code> at the end. A request matches only
+    when its path is exactly this one, as the client sent it, and the query
+    string does not matter. TRACE follows
+    <directive module="core">TraceEnable</directive>, and methods other
+    than GET, HEAD and TRACE get 405.</p>
+    <p>A virtual host without this directive takes the main server's
+    path.</p>
+</usage>
+</directivesynopsis>
+
+<directivesynopsis>
+<name>ZstdDczOffer</name>
+<description>Offer the dcz dictionary in a Link header</description>
+<syntax>ZstdDczOffer On|Off</syntax>
+<default>ZstdDczOffer On</default>
+<contextlist><context>server config</context><context>virtual host</context>
+<context>directory</context></contextlist>
+
+<usage>
+    <p>The <directive>ZstdDczOffer</directive> directive turns the Link
+    header that offers the dictionary on or off. <code>Off</code> keeps
+    serving the dictionary and compressing with it for clients that
+    already hold it. It matters only where dcz applies.</p>
 </usage>
 </directivesynopsis>
 
 <directivesynopsis>
 <name>ZstdFilterNote</name>
 <description>Places the compression ratio in a note for logging</description>
-<syntax>ZstdFilterNote [<var>type</var>] <var>notename</var></syntax>
+<syntax>ZstdFilterNote [Input|Output|Ratio] <var>notename</var></syntax>
 <contextlist><context>server config</context><context>virtual host</context>
 </contextlist>
 
@@ -88,35 +527,98 @@ AddOutputFilterByType ZSTD_COMPRESStext/html text/plain text/xml text/php text/c
     adding the value to your <a href="../logs.html#accesslog"
     >access log</a>.</p>
 
+    <p><code>Input</code> is the size of the body before compression and
+    <code>Output</code> the size sent, dcz header included.
+    <code>Ratio</code> is the output as a whole-number percentage of the
+    input, or <code>-</code> for an empty body. With one argument the
+    directive sets the <code>Ratio</code> note. A response that was not
+    compressed, a HEAD response among them, or whose compression failed,
+    sets no note.</p>
+
     <example><title>Example</title>
     <highlight language="config">
-ZstdFilterNote zstd_ratio
+ZstdFilterNote Input zstd_in
+ZstdFilterNote Output zstd_out
+ZstdFilterNote Ratio zstd_ratio
 
 LogFormat '"%r" %{zstd_out}n/%{zstd_in}n (%{zstd_ratio}n)' zstd
-CustomLog "logs/zstd_log" LogFormat '"%r" %{zstd_out}n/%{zstd_in}n (%{zstd_ratio}n)' zstd
-
+CustomLog "logs/zstd_log" zstd
     </highlight>
     </example>
+    <p>A virtual host takes each note it does not set from the main
+    server.</p>
 </usage>
 <seealso><module>mod_log_config</module></seealso>
 </directivesynopsis>
 
 <directivesynopsis>
-<name>ZstdAlterETag</name>
-<description>Specifies how to change the ETag header when the response is compressed</description>
-<syntax>ZstdAlterETag <var>value</var></syntax>
-<default>ZstdCompressionLevel AddSuffix</default>
+<name>ZstdMinLength</name>
+<description>Minimum Content-Length of a response to compress</description>
+<syntax>ZstdMinLength <var>bytes</var></syntax>
+<default>ZstdMinLength 0</default>
 <contextlist><context>server config</context><context>virtual host</context>
-</contextlist>
+<context>directory</context></contextlist>
 
 <usage>
-    <p>The <directive>ZstdCoZstdAlterETag</directive> : AddSuffix, NoChange, Remove, (default: AddSuffix)
-  </p>
-  <example><title>Example</title>
-    <highlight language="config">
-ZstdAlterETag AddSuffix
-    </highlight>
-    </example>
+    <p>The <directive>ZstdMinLength</directive> directive leaves a response
+    uncompressed when its Content-Length is below this many bytes. Such a
+    response gets no Vary from <module>mod_zstd</module>, since it never
+    varies. A response without Content-Length is compressed whatever its
+    size. httpd 2.4.59 and later drop the Content-Length of CGI and FastCGI
+    responses unless the <code>ap_trust_cgilike_cl</code> environment
+    variable is set, so those count as having none. 0 compresses every
+    size.</p>
+</usage>
+</directivesynopsis>
+
+<directivesynopsis>
+<name>ZstdStatic</name>
+<description>Send a precompressed FILE.zst for FILE</description>
+<syntax>ZstdStatic Off|On|Always</syntax>
+<default>ZstdStatic Off</default>
+<contextlist><context>server config</context><context>virtual host</context>
+<context>directory</context><context>.htaccess</context></contextlist>
+<override>FileInfo</override>
+
+<usage>
+    <p>The <directive>ZstdStatic</directive> directive sends
+    <code>FILE.zst</code> for a request that maps to <code>FILE</code>.
+    <code>On</code> sends it to clients that accept zstd under the rules in
+    <a href="#order">Accept-Encoding and filter order</a>.
+    <code>Always</code> sends it to every client and adds no Vary.</p>
+    <p>It acts only on GET and HEAD requests that the default handler would
+    serve, after <module>mod_rewrite</module>, <module>mod_dir</module> and
+    MultiViews have picked the file. A CGI script or any other handler
+    still runs. Subrequests never get a <code>.zst</code>, and neither does
+    a <code>FILE</code> that already has a Content-Encoding, for example
+    from <directive module="mod_mime">AddEncoding</directive>.
+    <code>FILE</code> need not exist. Without it a zstd client gets the
+    <code>.zst</code> and other clients get 404. The per-directory settings
+    and access checks of <code>FILE</code> apply to the response. See
+    <a href="#static">Precompressed files</a>.</p>
+</usage>
+</directivesynopsis>
+
+<directivesynopsis>
+<name>ZstdTargetCBlockSize</name>
+<description>Target size of compressed blocks</description>
+<syntax>ZstdTargetCBlockSize <var>bytes</var></syntax>
+<default>ZstdTargetCBlockSize 0</default>
+<contextlist><context>server config</context><context>virtual host</context>
+<context>directory</context></contextlist>
+
+<usage>
+    <p>The <directive>ZstdTargetCBlockSize</directive> directive makes
+    libzstd cut its output into blocks of about this size. A client decodes
+    a block only once all of it has arrived, and a zstd block can hold up
+    to 128 KiB. With 4096 the largest block of a 300 KB page went from
+    30,106 to 4,656 bytes, so a browser can start on the top of the page
+    sooner.</p>
+    <p>0 leaves the block size to libzstd and loads with any libzstd. Any
+    other value needs a
+    <module>mod_zstd</module> built against libzstd 1.5.6 or newer, and it
+    must lie within the range that the loaded libzstd reports, 1340 to
+    131072 with libzstd 1.5.7.</p>
 </usage>
 </directivesynopsis>
 

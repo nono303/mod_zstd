@@ -10,7 +10,10 @@ package ZstdTest;
 #   ZT_TMP       a scratch directory (default: the system temp directory)
 #   ZT_KEEP      keep each server root after the test when set
 #   ZT_H2C       when set, every server loads mod_http2 with "Protocols h2c
-#                http/1.1" and get() sends its requests over h2c
+#                http/1.1" and get() sends its requests over h2c. h2c needs
+#                event or worker: mod_http2 does not support prefork.
+#   ZT_MPM       the MPM every server loads: event (the default), worker or
+#                prefork. start_httpd(mpm => ...) overrides it for one server.
 
 use strict;
 use warnings;
@@ -19,15 +22,32 @@ use Exporter 'import';
 use File::Temp qw(tempdir);
 use File::Path qw(make_path);
 use File::Spec;
-use File::Basename qw(dirname);
+use File::Basename qw(basename dirname);
 use IO::Socket::INET;
 use POSIX qw(:sys_wait_h);
 use Time::HiRes qw(sleep time);
 
 our @EXPORT = qw(start_httpd config_test rename_module zstd_decode
-                 zstd_decode_partial zstd_frames gen_text write_file read_file);
+                 zstd_decode_partial zstd_frames gen_text write_file read_file h2c_mpm
+                 preload free_counter);
 
 my @servers;
+
+# On SIGINT, SIGTERM, SIGHUP, SIGQUIT or SIGPIPE, as from a Ctrl-C of prove,
+# stop every server this process started, then die of the signal. A signal
+# that is ignored when the module loads, as nohup ignores SIGHUP, stays
+# ignored. $handled holds the signals that get the handler.
+my $handled = POSIX::SigSet->new;
+for my $sig (qw(INT TERM HUP QUIT PIPE)) {
+    next if ($SIG{$sig} // '') eq 'IGNORE';
+    $handled->addset(POSIX->can("SIG$sig")->());
+    $SIG{$sig} = sub {
+        $_->stop for @servers;
+        $SIG{$sig} = 'DEFAULT';
+        POSIX::sigprocmask(POSIX::SIG_UNBLOCK(), POSIX::SigSet->new(POSIX->can("SIG$sig")->()));
+        kill($sig, $$);
+    };
+}
 
 for my $var (qw(ZT_HTTPD ZT_MODULES ZT_MOD_ZSTD)) {
     die "ZstdTest: $var is not set\n" unless $ENV{$var};
@@ -52,6 +72,13 @@ sub read_file {
     my $data = <$fh>;
     close($fh);
     return defined $data ? $data : '';
+}
+
+# The MOD_ZSTD_VERSION of the module under test.
+sub module_version {
+    my ($v) = read_file($ENV{ZT_MOD_ZSTD}) =~ m{mod_zstd/(\d+\.\d+\.\d+)\0};
+    die "ZstdTest: no mod_zstd version in $ENV{ZT_MOD_ZSTD}\n" unless defined $v;
+    return $v;
 }
 
 # Deterministic text that compresses about as well as prose.
@@ -96,8 +123,9 @@ sub _free_port {
 sub _conf {
     my ($self, $port) = @_;
     my $root = $self->{root};
-    my @mods = (qw(mpm_event unixd authz_core mime log_config dir filter
-                   headers setenvif cgid alias env), @{$self->{modules}});
+    my $pf = $self->{mpm} eq 'prefork';
+    my @mods = ("mpm_$self->{mpm}", qw(unixd authz_core mime log_config dir filter
+                headers setenvif), $pf ? 'cgi' : 'cgid', qw(alias env), @{$self->{modules}});
     push @mods, 'http2' if $self->{h2c} && !grep { $_ eq 'http2' } @mods;
     my $conf = "ServerRoot \"$root\"\n"
         . "Listen 127.0.0.1:$port\n"
@@ -109,10 +137,12 @@ sub _conf {
         . _modules_conf(@mods)
         . "LoadModule zstd_module $ENV{ZT_MOD_ZSTD}\n"
         . ($self->{h2c} ? "Protocols h2c http/1.1\n" : '')
-        . "StartServers 1\nServerLimit 1\nThreadLimit 8\nThreadsPerChild 8\n"
-        . "MaxRequestWorkers 8\nMinSpareThreads 1\nMaxSpareThreads 8\n"
+        . ($pf ? join('', map { "$_ $self->{children}\n" }
+                      qw(StartServers ServerLimit MaxRequestWorkers MinSpareServers MaxSpareServers))
+               : "StartServers 1\nServerLimit 1\nThreadLimit 8\nThreadsPerChild 8\n"
+               . "MaxRequestWorkers 8\nMinSpareThreads 1\nMaxSpareThreads 8\n")
         . "Timeout 30\n"
-        . "ScriptSock $root/logs/cgisock\n"
+        . ($pf ? '' : "ScriptSock $root/logs/cgisock\n")
         . "TypesConfig $root/conf/mime.types\n"
         . "AddType text/html .html\nAddType text/plain .txt\n"
         . "AddType application/octet-stream .bin\n"
@@ -134,14 +164,21 @@ sub _setup {
     my (%opt) = @_;
     my $tmp = $ENV{ZT_TMP} || File::Spec->tmpdir;
     make_path($tmp);
+    my $mpm = $opt{mpm} || $ENV{ZT_MPM} || 'event';
+    die "ZstdTest: unknown MPM '$mpm'\n" unless $mpm =~ /^(?:event|worker|prefork)$/;
     my $self = bless {
         root     => tempdir('zt-XXXXXXXX', DIR => $tmp, CLEANUP => !$ENV{ZT_KEEP}),
         conf     => defined $opt{conf} ? $opt{conf} : '',
         modules  => $opt{modules} || [],
         loglevel => $opt{loglevel} || 'info',
         env      => $opt{env} || {},
-        h2c      => $opt{h2c} || $ENV{ZT_H2C},
+        h2c      => exists $opt{h2c} ? $opt{h2c} : $ENV{ZT_H2C},
+        mpm      => $mpm,
+        children => $mpm eq 'prefork' && !$opt{one_child} ? 8 : 1,
+        owner    => $$,
     }, __PACKAGE__;
+    die "ZstdTest: h2c needs event or worker, mod_http2 does not support prefork (AH10034)\n"
+        if $self->{h2c} && $mpm eq 'prefork';
     my $root = $self->{root};
     make_path("$root/htdocs", "$root/logs", "$root/conf");
     write_file("$root/conf/mime.types", '');
@@ -159,41 +196,61 @@ sub _setup {
 }
 
 sub _spawn {
-    my ($self, @args) = @_;
+    my ($self, $mask, @args) = @_;
     my $root = $self->{root};
-    my $pid = fork();
-    die "fork: $!" unless defined $pid;
+    my $pid = $self->{pid} = fork();
+    if (!defined $pid) {
+        POSIX::sigprocmask(POSIX::SIG_SETMASK(), $mask) if $mask;
+        die "fork: $!";
+    }
     if ($pid == 0) {
+        POSIX::sigprocmask(POSIX::SIG_SETMASK(), $mask) if $mask;
         open(STDIN, '<', '/dev/null');
         open(STDOUT, '>>', "$root/logs/stderr");
         open(STDERR, '>&', \*STDOUT);
         $ENV{$_} = $self->{env}{$_} for keys %{$self->{env}};
+        POSIX::setpgid(0, 0) unless $args[0] eq '-t';
         exec($ENV{ZT_HTTPD}, @args) or POSIX::_exit(127);
     }
     return $pid;
 }
 
+# The MPM for a server that serves h2c: ZT_MPM's, or event in place of
+# prefork.
+sub h2c_mpm {
+    my $m = $ENV{ZT_MPM} || 'event';
+    return $m eq 'prefork' ? 'event' : $m;
+}
+
 # Start httpd and wait until it accepts connections. Dies with the logs if
 # it does not start, so a test can never pass against a missing server.
-# Options: conf (more config; __ROOT__ and __PORT__ are replaced), files
-# and scripts (path => content under the document root; scripts get a
-# Perl #! line and run as CGI), modules (more shared modules to load),
-# loglevel, env (environment for httpd), h2c (serve h2c as ZT_H2C does),
-# prepare (code called with the server root before httpd starts).
+# httpd runs in a process group of its own, since prefork's stop signals
+# the whole group. Options: conf (more config; __ROOT__ and __PORT__ are
+# replaced), files and scripts (path => content under the document root;
+# scripts get a Perl #! line and run as CGI), modules (more shared modules
+# to load), loglevel, env (environment for httpd), h2c (serve h2c as
+# ZT_H2C does; 0 turns it off), mpm (in place of ZT_MPM), one_child (prefork starts 1
+# child, not 8; for a server whose test reads one child's /proc and makes
+# no concurrent or self-proxied request), prepare (code called with the
+# server root before httpd starts).
 sub start_httpd {
     my (%opt) = @_;
     my $self = _setup(%opt);
     my $root = $self->{root};
+    push @servers, $self;
     for my $try (1 .. 5) {
         my $port = _free_port();
         write_file("$root/conf/httpd.conf", $self->_conf($port));
         unlink("$root/logs/error_log", "$root/logs/stderr");
-        my $pid = $self->_spawn('-DFOREGROUND', '-f', "$root/conf/httpd.conf");
+        my $old = POSIX::SigSet->new;
+        POSIX::sigprocmask(POSIX::SIG_BLOCK(), $handled, $old);
+        my $pid = $self->{pid} = $self->_spawn($old, '-DFOREGROUND', '-f', "$root/conf/httpd.conf");
+        POSIX::sigprocmask(POSIX::SIG_SETMASK(), $old);
         my $deadline = time + 20;
         my $up = 0;
         while (time < $deadline) {
             if (waitpid($pid, WNOHANG) == $pid) {
-                $pid = 0;
+                $pid = $self->{pid} = 0;
                 last;
             }
             my $s = IO::Socket::INET->new(PeerAddr => '127.0.0.1',
@@ -205,18 +262,25 @@ sub start_httpd {
             }
             sleep(0.05);
         }
-        my $log = (-e "$root/logs/error_log" ? read_file("$root/logs/error_log") : '')
-                . (-e "$root/logs/stderr" ? read_file("$root/logs/stderr") : '');
-        if ($up && $log =~ /mod_zstd cl:/) {
-            $self->{pid} = $pid;
+        my $log;
+        while (1) {
+            if ($up && waitpid($pid, WNOHANG) == $pid) {
+                $pid = $self->{pid} = 0;
+            }
+            $log = (-e "$root/logs/error_log" ? read_file("$root/logs/error_log") : '')
+                 . (-e "$root/logs/stderr" ? read_file("$root/logs/stderr") : '');
+            last if !$up || !$pid || $log =~ /mod_zstd cl:/ || time > $deadline;
+            sleep(0.05);
+        }
+        if ($up && $pid && $log =~ /mod_zstd cl:/) {
             $self->{port} = $port;
-            push @servers, $self;
             return $self;
         }
         if ($pid) {
             kill('TERM', $pid);
             waitpid($pid, 0);
         }
+        $self->{pid} = 0;
         next if $log =~ /Address already in use/;
         die "ZstdTest: httpd did not start"
             . ($up ? " (no mod_zstd startup line)" : '') . ":\n$log";
@@ -226,13 +290,14 @@ sub start_httpd {
 
 # Run httpd -t on a generated config. Returns (exit status, output). A run
 # that takes longer than the timeout option (default 30 seconds) is killed
-# and returns 124.
+# and returns 124. httpd -t stays in this process's group, where a Ctrl-C
+# reaches it.
 sub config_test {
     my (%opt) = @_;
     my $self = _setup(%opt);
     my $root = $self->{root};
     write_file("$root/conf/httpd.conf", $self->_conf(_free_port()));
-    my $pid = $self->_spawn('-t', '-f', "$root/conf/httpd.conf");
+    my $pid = $self->_spawn(undef, '-t', '-f', "$root/conf/httpd.conf");
     my $deadline = time + ($opt{timeout} || 30);
     my $status;
     while (1) {
@@ -294,9 +359,56 @@ C
     return "LoadModule zt_rename_module $rename_so\n";
 }
 
+# Build a shared object for LD_PRELOAD from C source. Returns its path, or
+# undef without a C compiler.
+sub preload {
+    my ($name, $c) = @_;
+    return undef unless system('cc --version >/dev/null 2>&1') == 0;
+    my $dir = tempdir('so-XXXXXXXX', DIR => $ENV{ZT_TMP} || File::Spec->tmpdir, CLEANUP => 1);
+    write_file("$dir/$name.c", $c);
+    system("cc -shared -fPIC -o '$dir/$name.so' '$dir/$name.c' -ldl") == 0
+        or die "ZstdTest: cannot build $name.so\n";
+    return "$dir/$name.so";
+}
+
+# The environment for an httpd in which each ZSTD_freeCCtx call of the
+# module at ZT_MOD_ZSTD on a context appends the caller's pid to $file, one
+# line each. Empty without a C compiler.
+sub free_counter {
+    my ($file) = @_;
+    my $so = preload('frees', <<'C') or return ();
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+size_t ZSTD_freeCCtx(void *cctx) {
+    size_t (*real)(void *) = (size_t (*)(void *)) dlsym(RTLD_NEXT, "ZSTD_freeCCtx");
+    const char *mod = getenv("ZT_FREE_MODULE"), *name;
+    Dl_info info;
+    if (cctx && mod && dladdr(__builtin_return_address(0), &info) && info.dli_fname
+        && (name = strrchr(info.dli_fname, '/')) && strcmp(name + 1, mod) == 0) {
+        char line[64];
+        int fd = open(getenv("ZT_FREE_LOG"), O_WRONLY | O_APPEND | O_CREAT, 0644);
+        int n = snprintf(line, sizeof(line), "%d\n", (int) getpid());
+        if (fd >= 0) {
+            if (write(fd, line, n) != n) {
+            }
+            close(fd);
+        }
+    }
+    return real(cctx);
+}
+C
+    return (LD_PRELOAD => $so, ZT_FREE_LOG => $file, ZT_FREE_MODULE => basename($ENV{ZT_MOD_ZSTD}));
+}
+
 sub port { $_[0]{port} }
 sub root { $_[0]{root} }
 sub pid  { $_[0]{pid} }
+sub mpm  { $_[0]{mpm} }
 sub url  { "http://127.0.0.1:$_[0]{port}$_[1]" }
 sub h2c  { $_[0]{h2c} }
 
@@ -304,6 +416,18 @@ sub h2c  { $_[0]{h2c} }
 sub protocol { $_[0]{h2c} ? 'HTTP/2.0' : 'HTTP/1.1' }
 
 sub error_log { read_file("$_[0]{root}/logs/error_log") }
+
+# What ZstdContextCache logged with zstd:trace1 after offset $from of the
+# error log: [pid, what, size, idle] for each line, where what is reused,
+# kept or freed and idle counts the contexts idle in that child after it.
+sub cache_events {
+    my ($self, $from) = @_;
+    my @e;
+    for my $line (split(/\n/, substr($self->error_log, $from // 0))) {
+        push @e, [$1, $2, $3, $4] if $line =~ /\[pid (\d+)\b.*ZstdContextCache: (reused|kept|freed) a context of (\d+) bytes, (\d+) idle/;
+    }
+    return @e;
+}
 
 # The error log once it matches $re, or as it is after 20 seconds.
 sub error_log_until {
@@ -354,37 +478,59 @@ sub access_log {
     return @lines;
 }
 
-# The pids of the MPM child processes (those with more than one thread).
+# The pids of the MPM child processes, waiting up to 10 s until all of
+# them run. Under prefork that is every child of httpd. Otherwise it is
+# those with more than one thread, which leaves out the cgid daemon.
 sub children {
     my ($self) = @_;
+    my $deadline = time + 10;
     my @kids;
-    for my $stat (glob('/proc/[0-9]*/stat')) {
-        open(my $fh, '<', $stat) or next;
-        my $line = <$fh>;
-        close($fh);
-        next unless defined $line && $line =~ /^(\d+) \(.*\) \S (\d+) /;
-        next unless $2 == $self->{pid};
-        my $pid = $1;
-        my @tasks = glob("/proc/$pid/task/*");
-        push @kids, $pid if @tasks > 1;
+    while (1) {
+        @kids = ();
+        for my $stat (glob('/proc/[0-9]*/stat')) {
+            open(my $fh, '<', $stat) or next;
+            my $line = <$fh>;
+            close($fh);
+            next unless defined $line && $line =~ /^(\d+) \(.*\) \S (\d+) /;
+            next unless $2 == $self->{pid};
+            my $pid = $1;
+            my @tasks = glob("/proc/$pid/task/*");
+            push @kids, $pid if $self->{mpm} eq 'prefork' || @tasks > 1;
+        }
+        last if @kids >= $self->{children} || time > $deadline;
+        sleep(0.05);
     }
     return @kids;
 }
 
+# Stop httpd with SIGTERM. True when it exits with status 0 within the
+# timeout option (default 15 seconds). Otherwise its process group gets
+# SIGKILL, so no MPM child outlives it, and stop returns false. An httpd
+# that has already exited, or that this process cannot reap, gets no
+# SIGTERM.
 sub stop {
-    my ($self) = @_;
-    return unless $self->{pid};
-    kill('TERM', $self->{pid});
-    my $deadline = time + 15;
+    my ($self, %opt) = @_;
+    return 1 unless $self->{pid} && $self->{owner} == $$;
+    my $pid = $self->{pid};
+    if (waitpid($pid, WNOHANG) != 0) {
+        $self->{pid} = 0;
+        kill('KILL', -$pid);
+        return 0;
+    }
+    kill('TERM', $pid);
+    my $deadline = time + ($opt{timeout} || 15);
+    my ($gone, $ok) = (0, 0);
     while (time < $deadline) {
-        last if waitpid($self->{pid}, WNOHANG) == $self->{pid};
+        if (waitpid($pid, WNOHANG) == $pid) {
+            ($gone, $ok) = (1, $? == 0);
+            last;
+        }
         sleep(0.05);
     }
-    if (kill(0, $self->{pid})) {
-        kill('KILL', $self->{pid});
-        waitpid($self->{pid}, 0);
-    }
+    kill('KILL', -$pid) unless $ok;
+    waitpid($pid, 0) unless $gone;
     $self->{pid} = 0;
+    return $ok;
 }
 
 END {

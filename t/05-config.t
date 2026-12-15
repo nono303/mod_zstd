@@ -28,8 +28,9 @@ like($out, qr/ZstdAlterETag accepts only 'AddSuffix', 'NoChange' and 'Remove'/, 
 isnt($rc, 0, 'unknown ZstdFilterNote type is rejected');
 like($out, qr/Unknown ZstdFilterNote type 'Speed'/, 'ZstdFilterNote: message');
 
+my $version = ZstdTest::module_version();
 my $s = start_httpd(conf => "ZstdCompressionLevel 7\n");
-like($s->error_log, qr/AH30307: mod_zstd cl:7, wk:\d+ \(v1\.0\.3, zstd \d+\.\d+\.\d+\)/,
+like($s->error_log, qr/AH30307: mod_zstd cl:7, wk:\d+ \(v\Q$version\E, zstd \d+\.\d+\.\d+\)/,
      'startup line names the level, workers and versions');
 $s->stop;
 

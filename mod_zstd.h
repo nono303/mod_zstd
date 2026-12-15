@@ -121,6 +121,7 @@ typedef struct zstd_server_config_t {
     const char *dcz_uri;
     zstd_dcz_cdict_t *dcz_cdict;
     const char *dcz_link;
+    apr_size_t context_cache;
 } zstd_server_config_t;
 
 /* -1 in a field means not set here */
@@ -147,8 +148,25 @@ typedef struct zstd_accept_t {
     int gzip;
 } zstd_accept_t;
 
+typedef struct zstd_idle_ctx_t {
+    struct zstd_idle_ctx_t *next;
+    ZSTD_CCtx *cctx;
+    apr_size_t size;
+} zstd_idle_ctx_t;
+
+typedef struct zstd_ctx_cache_t {
+#if APR_HAS_THREADS
+    apr_thread_mutex_t *mutex;
+#endif
+    zstd_idle_ctx_t *idle;
+    apr_size_t count;
+    apr_size_t limit;
+} zstd_ctx_cache_t;
+
 typedef struct zstd_ctx_t {
     ZSTD_CCtx *cctx;
+    request_rec *r;
+    int cached;
     int workers;
     apr_bucket_brigade *bb;
     char *buffer;

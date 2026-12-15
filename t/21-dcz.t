@@ -421,7 +421,7 @@ my ($mem_file, $mem_hex, $mem_ad) = dictionary('mem', gen_text(1 << 20, 75));
 my $mem_body = gen_text(20_000, 76);
 sub dcz_frame_at {
     my ($level, %opt) = @_;
-    my $m = start_httpd(files => { 'mem.html' => $mem_body }, env => $opt{env},
+    my $m = start_httpd(one_child => 1, files => { 'mem.html' => $mem_body }, env => $opt{env},
                         conf => "ZstdDczDictionary $mem_file\nSetOutputFilter ZSTD_COMPRESS\n"
                               . "ZstdCompressionLevel $level\n");
     $m->get('/mem.html');
@@ -462,6 +462,10 @@ static char *slurp(const char *path, size_t *len) {
     return p;
 }
 int main(int argc, char **argv) {
+    if (argc < 6) {
+        printf("%u\n", ZSTD_versionNumber());
+        return 0;
+    }
     size_t dlen, blen, n;
     char *d = slurp(argv[1], &dlen), *b = slurp(argv[2], &blen), *out;
     int level = atoi(argv[3]), pref = atoi(argv[4]), wlog = atoi(argv[5]);
@@ -488,6 +492,11 @@ C
     write_file("$c/body", $mem_body);
     system("cc -o '$c/ref' '$c/ref.c' -lzstd 2>'$c/cc.log'") == 0
         or skip 'the reference program does not build', 4;
+    my $loaded = $s->error_log =~ /AH30307: .*, zstd (\d+)\.(\d+)\.(\d+)\)/
+                 ? $1 * 10000 + $2 * 100 + $3 : 0;
+    my $ref_version = `'$c/ref'` + 0;
+    skip "the reference program runs on libzstd $ref_version, mod_zstd on $loaded", 4
+        if $ref_version != $loaded;
     # ZSTD_dictDefaultAttach, ZSTD_dictForceAttach, ZSTD_dictForceCopy
     my %ref = map { $_->[0] => scalar `'$c/ref' '$mem_file' '$c/body' $_->[1] $_->[2] 20` }
               (['1 own', 1, 0], ['1 attach', 1, 1], ['1 copy', 1, 2], ['3 own', 3, 0],

@@ -72,7 +72,7 @@ LoadModule zstd_module modules/mod_zstd.so
 
 ### Next to mod_deflate and mod_brotli
 
-mod_zstd reads every Accept-Encoding line of a request and its q values, as RFC 9110, section 12.5.3 defines them. It compresses when the client gives zstd a q above 0 and gives none of br, gzip and x-gzip a higher q. A tie goes to zstd. `zstd;q=0` refuses zstd, and so does a malformed element such as `zstd;q=abc`. Like the nginx module, mod_zstd ignores `*`. `Accept-Encoding: *` gets an uncompressed response, and `zstd;q=0.5, *;q=1` gets zstd, although `*` gives br and gzip the higher q there.
+mod_zstd reads every Accept-Encoding line of a request and its q values, as RFC 9110, section 12.5.3 defines them. It compresses when the client gives zstd a q above 0 and gives none of br, gzip and x-gzip a higher q. A tie goes to zstd. `zstd;q=0` refuses zstd, and so does a malformed element such as `zstd;q=abc`. mod_zstd ignores `*`. `Accept-Encoding: *` gets an uncompressed response, and `zstd;q=0.5, *;q=1` gets zstd, although `*` gives br and gzip the higher q there.
 
 When br or gzip has the higher q, mod_zstd leaves the response uncompressed for the next filter. mod_brotli or mod_deflate can then answer with br or gzip, but only if they come after mod_zstd in the filter chain. Without them the response goes out uncompressed. Neither of them compares q values with zstd's. Placed before mod_zstd, mod_deflate takes `gzip, zstd` and even `zstd;q=1, gzip;q=0.5`, and mod_brotli does the same with br. So name ZSTD_COMPRESS first:
 
@@ -98,13 +98,13 @@ mod_zstd compresses a response when all of these hold:
 
 A compressed response loses Content-Length, Content-MD5 and Accept-Ranges, and [ZstdAlterETag](#zstdalteretag) decides its ETag. A Range request gets the whole compressed body with status 200, because a range of compressed bytes would change with the level and the libzstd version under the same ETag. A HEAD response gets the Content-Encoding, Vary and ETag of the GET, and no Content-Length. When libzstd cannot set up a response's compression, mod_zstd logs why and sends the response uncompressed. A response that passes every check but the last carries `Vary: Accept-Encoding`, whether this client gets zstd or not, so a shared cache never hands a zstd body to a client without zstd. A response below ZstdMinLength gets no Vary from mod_zstd, because it never varies.
 
-mod_zstd hands the response's Content-Length to libzstd. libzstd then sizes its window and tables for the body and writes the size into the frame header. At level 19 a 40 KB file raised a child's peak memory by 1 MiB this way, against 81 MiB for a body of unknown size. A body that turns out shorter or longer than its Content-Length fails the response, and the error log shows "AH30317: Response body is shorter than its Content-Length of 100000". If part of the response has gone out, the client sees it end early. Over HTTP/1.1 httpd closes the connection without the final chunk, and over HTTP/2 it resets the stream. If nothing has gone out yet, for example because a CGI script wrote its whole body at once and the body is too long, the client gets a complete 502 error page instead. mod_cache stores neither.
+mod_zstd hands the response's Content-Length to libzstd. libzstd then sizes its window and tables for the body and writes the size into the frame header. A body that turns out shorter or longer than its Content-Length fails the response, and the error log shows "AH30317: Response body is shorter than its Content-Length of 100000". If part of the response has gone out, the client sees it end early. Over HTTP/1.1 httpd closes the connection without the final chunk, and over HTTP/2 it resets the stream. If nothing has gone out yet, for example because a CGI script wrote its whole body at once and the body is too long, the client gets a complete 502 error page instead. mod_cache stores neither.
 
 So a handler or an application that sends a wrong Content-Length, such as a script that sets the header itself, now gets failed responses. Releases up to 1.0.3 dropped the header and sent such a body whole, as mod_deflate does. The same goes for a filter that runs before mod_zstd and changes the body but keeps Content-Length. httpd's own filters remove it.
 
 zstd responses use one libzstd worker thread per CPU. The startup line gives the number as `wk:`.
 
-Levels 20 to 22 search harder than level 19 but keep its window of 8 MiB and its table sizes. Chrome and Firefox refuse windows larger than 8 MiB, and level 22's own tables would cost 874 MB for a response of unknown length.
+Levels 20 to 22 search harder than level 19 but keep its window of 8 MiB and its table sizes, because Chrome and Firefox refuse windows larger than 8 MiB.
 
 ### mod_filter, 304 responses and FilterProtocol
 
@@ -158,7 +158,7 @@ Leaves a response uncompressed when its Content-Length is below this many bytes.
 - Default: `ZstdTargetCBlockSize 0`
 - Context: server config, virtual host, directory
 
-Makes libzstd cut its output into blocks of about this size. A client decodes a block only once all of it has arrived, and a zstd block can hold up to 128 KiB. With 4096 the largest block of a 300 KB page went from 30,106 to 4,656 bytes, so a browser can start on the top of the page sooner.
+Makes libzstd cut its output into blocks of about this size. A client decodes a block only once all of it has arrived, and a zstd block can hold up to 128 KiB. Smaller blocks let a browser start on the top of a page sooner.
 
 0 leaves the block size to libzstd and loads with any libzstd. Any other value needs a mod_zstd built against libzstd 1.5.6 or newer, and it must lie within the range that the loaded libzstd reports, 1340 to 131072 with libzstd 1.5.7. Otherwise the configuration does not load.
 
@@ -271,7 +271,7 @@ A cache that does key on it keeps one copy of each response that dcz applies to 
 
    Otherwise the response gets zstd, or no compression, as usual.
 
-A dcz body is a 40-byte header, which holds the dictionary's SHA-256, followed by a zstd frame made with the dictionary at the server's level. The frame carries a zstd checksum. Content-Length, the length check, ZstdTargetCBlockSize and the notes work as for zstd, the Output note counts the header, and ZstdAlterETag appends `-dcz`. dcz frames use no worker threads. With workers only the first job of a frame would use the dictionary and the server's level, and in one test an 80 MiB body at level 19 came out 47% larger. With LogLevel debug, the debug line of a dcz response shows `w:0`.
+A dcz body is a 40-byte header, which holds the dictionary's SHA-256, followed by a zstd frame made with the dictionary at the server's level. The frame carries a zstd checksum. Content-Length, the length check, ZstdTargetCBlockSize and the notes work as for zstd, the Output note counts the header, and ZstdAlterETag appends `-dcz`. dcz frames use no worker threads. With workers only the first job of a frame would use the dictionary and the server's level.
 
 Where dcz applies, Vary names Accept-Encoding and Available-Dictionary on zstd, dcz and identity responses alike. A server without a dictionary, a section with `ZstdDcz Off` and a .zst from ZstdStatic get `Vary: Accept-Encoding` alone. Vary does not name Sec-Fetch-Site, Sec-Fetch-Mode or Origin. `Vary: Origin` on every page would split shared caches per referring site.
 
@@ -302,7 +302,7 @@ ln -sfn "site-$h.dict" "$d/current.dict"
 apachectl -t && apachectl -k graceful
 ```
 
-The brotli line is optional. It writes `site-<hash>.dict.br`, which mod_zstd serves to clients that accept br. mod_zstd looks for it next to the file whose name holds the hash, the symlink's target, and not next to the symlink. With no .br file there is no br copy and no message. A .br file that is empty, larger than 100 MiB or not a regular file fails `apachectl -t`. mod_zstd does not decode it or check what it holds. It does not make a br copy itself either, because brotli at that quality is too slow for a restart. On an 8 MiB text file it took 19 s.
+The brotli line is optional. It writes `site-<hash>.dict.br`, which mod_zstd serves to clients that accept br. mod_zstd looks for it next to the file whose name holds the hash, the symlink's target, and not next to the symlink. With no .br file there is no br copy and no message. A .br file that is empty, larger than 100 MiB or not a regular file fails `apachectl -t`. mod_zstd does not decode it or check what it holds. It does not make a br copy itself either, because brotli at that quality is too slow for a restart.
 
 This loop reports every dictionary whose name does not contain its own SHA-256, and every .br file that does not decode to its dictionary:
 
@@ -365,7 +365,7 @@ Each response gets its own compression context on top, which mod_zstd frees when
 
 A file larger than the level's window also raises the window of its dcz responses, so that the window reaches as much of the file as RFC 9842 allows. That limit is 1.25 times the file size rounded down to a power of two, at least 8 MiB and at most 128 MiB. Each such response needs more memory than plain zstd at the same level.
 
-`apachectl -t` only reads the file and its .br. A start also makes the zstd copy and builds the CDicts, and requests wait until it is done. In one test on four cores:
+`apachectl -t` only reads the file and its .br. A start also makes the zstd copy and builds the CDicts, and requests wait until it is done.
 
 | file | level 3 | level 15 | level 19 |
 | --- | --- | --- | --- |
@@ -373,7 +373,7 @@ A file larger than the level's window also raises the window of its dcz response
 | 8 MiB | 0.7 s | 4.4 s | 4.6 s |
 | 100 MiB | 7.7 s | 42 s | 27 s |
 
-A graceful or SIGHUP restart keeps the file, its copies and its CDicts while the file, its .br and the level stay the same. It then took under 0.04 s with either file. That holds on Unix only. On Windows the child process that serves requests starts anew at each restart and builds everything again. A changed file, .br or level costs what a start costs. Once the new configuration has loaded, mod_zstd frees every file and CDict it no longer uses and logs each at info level.
+A graceful or SIGHUP restart keeps the file, its copies and its CDicts while the file, its .br and the level stay the same. That holds on Unix only. On Windows the child process that serves requests starts anew at each restart and builds everything again. A changed file, .br or level costs what a start costs. Once the new configuration has loaded, mod_zstd frees every file and CDict it no longer uses and logs each at info level.
 
 ### What it saves
 
@@ -385,14 +385,12 @@ dcz=$(zstd -15 -c -D site.dict page.html | wc -c)
 echo $((plain - dcz - 40))
 ```
 
-In one test a 1 MiB dictionary made of httpd manual pages saved 4,356 bytes per page at level 15 on 14 other manual pages of 20 to 313 KB. The estimate came within 73 bytes of that on every page. The dictionary's br copy of 117,312 bytes paid off after 27 pages. A dictionary of 112,640 bytes from `zstd --train` on the same pages saved 3,853 bytes per page, and its br copy of 26,862 bytes paid off after 7. For such a dictionary `-D` also uses the file's entropy tables, which dcz does not, and the estimate fell 2.5% short of the average.
-
-The CDict takes its search settings from the dictionary's size, and every dcz frame uses them, whatever the size of the response. So a dictionary much smaller than the responses can make large responses larger than plain zstd. In one test an 8 KB dictionary made 4 of 14 manual pages of 64 to 313 KB larger than plain zstd at level 2, 1 at level 3 and 3 at level 19. Run the estimate on your large responses before you use a small dictionary.
+The CDict takes its search settings from the dictionary's size, and every dcz frame uses them, whatever the size of the response. So a dictionary much smaller than the responses can make large responses larger than plain zstd. Run the estimate on your large responses before you use a small dictionary.
 
 ## Restarts and upgrades
 
 - After upgrading libzstd, stop and start httpd. httpd loads the new libzstd at a graceful or SIGHUP restart too, and mod_zstd then reads its dictionaries again. It cannot free the CDicts that the old libzstd made, so they stay allocated until httpd stops, and the error log says so with AH30335.
-- After upgrading mod_zstd, stop and start httpd as well. A new release reads the dictionaries again and leaves the old one's data allocated until httpd stops. mod_zstd tells builds apart by MOD_ZSTD_VERSION and ZSTD_DCZ_KEEP_LAYOUT, so a build from source that changes neither reuses what the old one kept.
+- After upgrading mod_zstd, stop and start httpd as well. A new release reads the dictionaries again and leaves the old one's data allocated until httpd stops.
 - Removing every ZstdDczDictionary line frees the dictionaries at the next restart. Removing the LoadModule line leaves them allocated until httpd stops, because no mod_zstd code runs to free them.
 
 ## Benchmark

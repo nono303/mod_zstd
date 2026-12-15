@@ -420,6 +420,42 @@ apachectl -t &amp;&amp; apachectl -k graceful
 </directivesynopsis>
 
 <directivesynopsis>
+<name>ZstdContextCache</name>
+<description>Idle compression contexts a child process keeps</description>
+<syntax>ZstdContextCache <var>contexts</var></syntax>
+<default>ZstdContextCache 0</default>
+<contextlist><context>server config</context></contextlist>
+
+<usage>
+    <p>The <directive>ZstdContextCache</directive> directive keeps up to
+    this many compression contexts in each child process after their
+    responses, and gives them to later responses that have no
+    Content-Length. The number takes digits only. 0 keeps no context.</p>
+    <p>Without a Content-Length, libzstd sizes a context's tables for the
+    level rather than the body, and a new context has to fault them in for
+    every response. For a 40 KB page a new context takes 2.8 to 3.1 ms of
+    CPU per request at level 3, 45 to 48 ms at level 15 and 67 to 70 ms at
+    level 19, and a kept one 0.67 to 0.74 ms, 4.3 to 5.2 ms and 20 to 23
+    ms. A response with a Content-Length always gets a new context and
+    frees it. Its context is sized for the body already, so reusing it
+    saves nothing measurable.</p>
+    <p>A kept context holds its tables and its worker threads, one thread
+    per CPU, which sit idle until a later response uses the context. With
+    32 worker threads each kept context grows the child's address space
+    by 546 MiB at level 3, 897 MiB at level 15 and 1490 MiB at level 19.
+    Their stacks take 256 MiB of that, 8 MiB each. It keeps 64 MiB
+    resident at level 15, 80 MiB at level 19 and none at level 3.</p>
+    <p>Each child process keeps its own contexts and frees them when it
+    exits. <code>LogLevel zstd:trace1</code> logs a line each time the
+    cache reuses, keeps or frees a context, with the context's size as
+    <code>ZSTD_sizeof_CCtx</code> reports it and the number of contexts
+    idle after it. That size counts what libzstd allocated, not resident
+    memory. A response with a Content-Length never touches the cache and
+    gets no line.</p>
+</usage>
+</directivesynopsis>
+
+<directivesynopsis>
 <name>ZstdDcz</name>
 <description>Use the dcz dictionary</description>
 <syntax>ZstdDcz On|Off</syntax>

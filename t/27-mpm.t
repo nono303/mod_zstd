@@ -3,7 +3,8 @@
 # responses in flight across a graceful restart and stops without SIGKILL.
 # A signal to a test stops the servers it started, and one that is ignored
 # when the harness loads stays ignored. stop() kills every process of an
-# httpd whose parent is stuck or crashed.
+# httpd whose parent is stuck or crashed. ZstdContextCache reuses
+# contexts, keeps no more than it may, and frees them when a child exits.
 
 use strict;
 use warnings;
@@ -221,6 +222,35 @@ for my $m (@mpms) {
     ok($s->stop, "$m: httpd exits on SIGTERM without SIGKILL");
     is_deeply([group($pid)], [], "$m: no process is left in its process group");
     unlike($s->error_log, qr/exit signal|AH00046/, "$m: at the stop no child crashed or needed SIGKILL");
+
+    # ZstdContextCache 2, with 8 clients at once and 3 CGI streams each. One
+    # more response alone after them makes the last trace line of each
+    # child count what it holds idle when it exits. A prefork child serves
+    # one response at a time, so it never holds more than 1.
+    my %frees = free_counter("$dir/frees-$m");
+    my $c = server(loglevel => 'info zstd:trace1', conf => $conf . "ZstdContextCache 2\n", env => \%frees);
+    @bad = clients($c, 8, sub { map { wrong('CGI stream', $c->get('/stream.cgi', headers => \@ae)) } 1 .. 3 });
+    push @bad, grep { $_ ne '' } wrong('CGI stream alone', $c->get('/stream.cgi', headers => \@ae));
+    is_deeply(\@bad, [], "$m, ZstdContextCache 2: 8 clients at once with 3 CGI streams each, then one alone: each decodes")
+        or diag(join("\n", @bad));
+    my @ev = $c->cache_events;
+    ok(scalar(grep { $_->[1] eq 'reused' } @ev), "$m, ZstdContextCache 2: contexts are reused");
+    my $most = $m eq 'prefork' ? 1 : 2;
+    ok(@ev && !grep({ $_->[3] > $most } @ev), "$m, ZstdContextCache 2: no child ever holds more than $most idle");
+    my %idle = map { $_->[0] => $_->[3] } @ev;
+    my $before = %frees && -e $frees{ZT_FREE_LOG} ? scalar(my @l = split(/\n/, read_file($frees{ZT_FREE_LOG}))) : 0;
+    $pid = $c->pid;
+    $c->stop;
+    my $deadline = time + 20;
+    sleep(0.05) while group($pid) && time < $deadline;
+    SKIP: {
+        skip 'no C compiler for the ZSTD_freeCCtx stand-in', 1 unless %frees;
+        my @lines = -e $frees{ZT_FREE_LOG} ? split(/\n/, read_file($frees{ZT_FREE_LOG})) : ();
+        is_deeply([sort @lines[$before .. $#lines]], [sort map { ($_) x $idle{$_} } keys %idle],
+                  "$m, ZstdContextCache 2: each child frees what it holds idle when it exits, once each")
+            or diag(explain(\%idle, [@lines[$before .. $#lines]], [map { "@$_" } @ev]),
+                    grep { /AH0004[56]|exit signal/ } split(/\n/, $c->error_log));
+    }
 
     # A signal to a test, as a Ctrl-C of prove sends to every test, stops
     # the server the test started. It reaches only the test, since httpd

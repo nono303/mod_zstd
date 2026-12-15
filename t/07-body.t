@@ -161,13 +161,29 @@ CONF
 # A module that passes a FLUSH or data after the EOS.
 SKIP: {
     my $apxs = $ENV{ZT_APXS} || dirname($ENV{ZT_HTTPD}) . '/apxs';
-    skip "no apxs at $apxs", 6 unless -x $apxs;
+    skip "no apxs at $apxs", 15 unless -x $apxs;
     my $dir = tempdir('mod-XXXXXXXX', DIR => $ENV{ZT_TMP} || File::Spec->tmpdir, CLEANUP => 1);
     write_file("$dir/mod_zt_after_eos.c", <<'C');
 #include "httpd.h"
 #include "http_config.h"
 #include "http_protocol.h"
 #include "util_filter.h"
+
+static apr_status_t fail_after_eos(ap_filter_t *f, apr_bucket_brigade *bb)
+{
+    apr_bucket *b;
+
+    if (f->ctx) {
+        apr_brigade_cleanup(bb);
+        return APR_ECONNABORTED;
+    }
+    for (b = APR_BRIGADE_FIRST(bb); b != APR_BRIGADE_SENTINEL(bb); b = APR_BUCKET_NEXT(b)) {
+        if (APR_BUCKET_IS_EOS(b)) {
+            f->ctx = f;
+        }
+    }
+    return ap_pass_brigade(f->next, bb);
+}
 
 static void pass(request_rec *r, apr_bucket *b)
 {
@@ -178,7 +194,9 @@ static void pass(request_rec *r, apr_bucket *b)
     ap_pass_brigade(r->output_filters, bb);
 }
 
-/* The body, then the EOS alone, then a FLUSH (?flush) or more data. */
+/* The body, then the EOS alone, then a FLUSH (?flush), a FLUSH whose pass
+ * below fails (?flushfail), a second EOS (?eos) or more data.
+ */
 static int after_eos_handler(request_rec *r)
 {
     apr_bucket_alloc_t *ba = r->connection->bucket_alloc;
@@ -187,10 +205,16 @@ static int after_eos_handler(request_rec *r)
         return DECLINED;
     }
     ap_set_content_type(r, "text/plain");
+    if (r->args && strcmp(r->args, "flushfail") == 0) {
+        ap_add_output_filter("ZT_FAIL_AFTER_EOS", NULL, r, r->connection);
+    }
     pass(r, apr_bucket_immortal_create("body\n", 5, ba));
     pass(r, apr_bucket_eos_create(ba));
-    if (r->args && strcmp(r->args, "flush") == 0) {
+    if (r->args && strncmp(r->args, "flush", 5) == 0) {
         pass(r, apr_bucket_flush_create(ba));
+    }
+    else if (r->args && strcmp(r->args, "eos") == 0) {
+        pass(r, apr_bucket_eos_create(ba));
     }
     else {
         pass(r, apr_bucket_immortal_create("more\n", 5, ba));
@@ -200,6 +224,8 @@ static int after_eos_handler(request_rec *r)
 
 static void register_hooks(apr_pool_t *p)
 {
+    ap_register_output_filter("ZT_FAIL_AFTER_EOS", fail_after_eos, NULL,
+                              AP_FTYPE_CONTENT_SET + 1);
     ap_hook_handler(after_eos_handler, NULL, NULL, APR_HOOK_MIDDLE);
 }
 
@@ -220,6 +246,27 @@ C
     }
     is($m->get('/a?data')->{code}, 200, 'after the EOS: the server still answers');
     unlike($m->error_log, qr/exit signal/, 'after the EOS: no child crashed');
+
+    # With ZstdContextCache a context goes back once, here after a second EOS
+    # and after a FLUSH that follows the EOS and fails below. Each child's
+    # trace reads kept, then reused and kept for each later response.
+    my $c = start_httpd(loglevel => 'info zstd:trace1',
+                        conf => "LoadModule zt_after_eos_module $dir/.libs/mod_zt_after_eos.so\n"
+                              . "SetOutputFilter ZSTD_COMPRESS\nZstdContextCache 1\n"
+                              . "<Location /a>\n    SetHandler zt-after-eos\n</Location>\n");
+    for my $q ('eos', 'flushfail', 'eos') {
+        $r = $c->get("/a?$q", headers => ['Accept-Encoding: zstd'], timeout => 10);
+        is($r->{code} . ' ' . ($r->header('Content-Encoding') // 'identity'), '200 zstd',
+           "ZstdContextCache, $q after the EOS: 200 zstd") or diag($r->{err});
+        is(zstd_decode($r->{body}), "body\n", "ZstdContextCache, $q after the EOS: decodes");
+    }
+    my %by;
+    push @{$by{$_->[0]}}, $_->[1] for $c->cache_events;
+    my @kept = grep { $_ eq 'kept' } map { @$_ } values %by;
+    ok(@kept == 3 && !grep({ "@$_" !~ /^kept(?: reused kept)*$/ } values %by),
+       'ZstdContextCache, after the EOS: each context went back once') or diag(explain(\%by));
+    is($c->get('/a?data')->{code}, 200, 'ZstdContextCache, after the EOS: the server still answers');
+    unlike($c->error_log, qr/exit signal/, 'ZstdContextCache, after the EOS: no child crashed');
 }
 
 done_testing();

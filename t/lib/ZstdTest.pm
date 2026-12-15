@@ -22,13 +22,14 @@ use Exporter 'import';
 use File::Temp qw(tempdir);
 use File::Path qw(make_path);
 use File::Spec;
-use File::Basename qw(dirname);
+use File::Basename qw(basename dirname);
 use IO::Socket::INET;
 use POSIX qw(:sys_wait_h);
 use Time::HiRes qw(sleep time);
 
 our @EXPORT = qw(start_httpd config_test rename_module zstd_decode
-                 zstd_decode_partial zstd_frames gen_text write_file read_file h2c_mpm);
+                 zstd_decode_partial zstd_frames gen_text write_file read_file h2c_mpm
+                 preload free_counter);
 
 my @servers;
 
@@ -358,6 +359,52 @@ C
     return "LoadModule zt_rename_module $rename_so\n";
 }
 
+# Build a shared object for LD_PRELOAD from C source. Returns its path, or
+# undef without a C compiler.
+sub preload {
+    my ($name, $c) = @_;
+    return undef unless system('cc --version >/dev/null 2>&1') == 0;
+    my $dir = tempdir('so-XXXXXXXX', DIR => $ENV{ZT_TMP} || File::Spec->tmpdir, CLEANUP => 1);
+    write_file("$dir/$name.c", $c);
+    system("cc -shared -fPIC -o '$dir/$name.so' '$dir/$name.c' -ldl") == 0
+        or die "ZstdTest: cannot build $name.so\n";
+    return "$dir/$name.so";
+}
+
+# The environment for an httpd in which each ZSTD_freeCCtx call of the
+# module at ZT_MOD_ZSTD on a context appends the caller's pid to $file, one
+# line each. Empty without a C compiler.
+sub free_counter {
+    my ($file) = @_;
+    my $so = preload('frees', <<'C') or return ();
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+size_t ZSTD_freeCCtx(void *cctx) {
+    size_t (*real)(void *) = (size_t (*)(void *)) dlsym(RTLD_NEXT, "ZSTD_freeCCtx");
+    const char *mod = getenv("ZT_FREE_MODULE"), *name;
+    Dl_info info;
+    if (cctx && mod && dladdr(__builtin_return_address(0), &info) && info.dli_fname
+        && (name = strrchr(info.dli_fname, '/')) && strcmp(name + 1, mod) == 0) {
+        char line[64];
+        int fd = open(getenv("ZT_FREE_LOG"), O_WRONLY | O_APPEND | O_CREAT, 0644);
+        int n = snprintf(line, sizeof(line), "%d\n", (int) getpid());
+        if (fd >= 0) {
+            if (write(fd, line, n) != n) {
+            }
+            close(fd);
+        }
+    }
+    return real(cctx);
+}
+C
+    return (LD_PRELOAD => $so, ZT_FREE_LOG => $file, ZT_FREE_MODULE => basename($ENV{ZT_MOD_ZSTD}));
+}
+
 sub port { $_[0]{port} }
 sub root { $_[0]{root} }
 sub pid  { $_[0]{pid} }
@@ -369,6 +416,18 @@ sub h2c  { $_[0]{h2c} }
 sub protocol { $_[0]{h2c} ? 'HTTP/2.0' : 'HTTP/1.1' }
 
 sub error_log { read_file("$_[0]{root}/logs/error_log") }
+
+# What ZstdContextCache logged with zstd:trace1 after offset $from of the
+# error log: [pid, what, size, idle] for each line, where what is reused,
+# kept or freed and idle counts the contexts idle in that child after it.
+sub cache_events {
+    my ($self, $from) = @_;
+    my @e;
+    for my $line (split(/\n/, substr($self->error_log, $from // 0))) {
+        push @e, [$1, $2, $3, $4] if $line =~ /\[pid (\d+)\b.*ZstdContextCache: (reused|kept|freed) a context of (\d+) bytes, (\d+) idle/;
+    }
+    return @e;
+}
 
 # The error log once it matches $re, or as it is after 20 seconds.
 sub error_log_until {

@@ -162,6 +162,38 @@ Makes libzstd cut its output into blocks of about this size. A client decodes a 
 
 0 leaves the block size to libzstd and loads with any libzstd. Any other value needs a mod_zstd built against libzstd 1.5.6 or newer, and it must lie within the range that the loaded libzstd reports, 1340 to 131072 with libzstd 1.5.7. Otherwise the configuration does not load.
 
+### ZstdContextCache
+
+- Syntax: `ZstdContextCache contexts`
+- Default: `ZstdContextCache 0`
+- Context: server config
+
+Keeps up to this many compression contexts in each child process after their responses, and gives them to later responses that have no Content-Length. The number takes digits only. 0 keeps no context. `apachectl -t` refuses the directive inside `<VirtualHost>`.
+
+Without a Content-Length, libzstd sizes a context's tables for the level rather than the body, and a new context has to fault them in for every response. CPU time per request for a 40 KB page:
+
+| level | new context | kept context |
+| --- | --- | --- |
+| 3 | 2.8 to 3.1 ms | 0.67 to 0.74 ms |
+| 15 | 45 to 48 ms | 4.3 to 5.2 ms |
+| 19 | 67 to 70 ms | 20 to 23 ms |
+
+A response with a Content-Length always gets a new context and frees it, as it does without the directive. Its context is sized for the body already, so reusing it saves nothing measurable.
+
+A kept context holds its tables and its worker threads, one thread per CPU as `wk:` in the startup line. The threads sit idle until a later response uses the context. With 32 worker threads, each kept context costs the child this much:
+
+| level | resident memory | idle threads | address space |
+| --- | --- | --- | --- |
+| 3 | none | 32 | 546 MiB |
+| 15 | 64 MiB | 32 | 897 MiB |
+| 19 | 80 MiB | 32 | 1490 MiB |
+
+The threads' stacks take 256 MiB of that address space, 8 MiB each.
+
+Each child process keeps its own contexts, so a server can hold this many idle contexts per child process, on top of the contexts in use. A child frees its idle contexts when it exits, as at a graceful restart.
+
+`LogLevel zstd:trace1` logs a line each time the cache reuses, keeps or frees a context. The line gives the context's size as `ZSTD_sizeof_CCtx` reports it and the number of contexts idle after it. That size counts what libzstd allocated, not resident memory. A response with a Content-Length never touches the cache and gets no line.
+
 ### ZstdStatic
 
 - Syntax: `ZstdStatic Off|On|Always`
@@ -361,7 +393,7 @@ mod_zstd builds one prepared dictionary, a CDict, for each file and compression 
 
 Levels 20 to 22 get level 19's sizes. The notice line gives the total for each file.
 
-Each response gets its own compression context on top, which mod_zstd frees when the frame ends. For a body of known length mod_zstd makes libzstd search a CDict larger than 1.125 MiB where it is, and the context is sized for the body. With an 8 MiB dictionary at level 19, a 200 KB body then takes 6 MB instead of 86 MB. libzstd may copy a smaller CDict into the context, which costs up to 1.125 MiB per response. For a body of unknown length the context is as large as plain zstd's at the same level, 94 MB at level 19.
+Each response gets its own compression context on top, which mod_zstd frees when the frame ends, unless [ZstdContextCache](#zstdcontextcache) keeps it. For a body of known length mod_zstd makes libzstd search a CDict larger than 1.125 MiB where it is, and the context is sized for the body. With an 8 MiB dictionary at level 19, a 200 KB body then takes 6 MB instead of 86 MB. libzstd may copy a smaller CDict into the context, which costs up to 1.125 MiB per response. For a body of unknown length the context is as large as plain zstd's at the same level, 94 MB at level 19.
 
 A file larger than the level's window also raises the window of its dcz responses, so that the window reaches as much of the file as RFC 9842 allows. That limit is 1.25 times the file size rounded down to a power of two, at least 8 MiB and at most 128 MiB. Each such response needs more memory than plain zstd at the same level.
 

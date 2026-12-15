@@ -1,6 +1,39 @@
 # changelog
 
 
+## 1.0.5 _(2026-12-15)_
+
+*  filter: add ZstdContextCache
+`README.md`
+`docs/mod_zstd.xml`
+`mod_zstd.c`
+`mod_zstd.h`
+`t/07-body.t`
+`t/26-context-cache.t`
+`t/27-mpm.t`
+`t/lib/ZstdTest.pm`
+*  docs: keep the README to configuration and usage
+`README.md`
+*  t: run the suite under every MPM
+`t/00-basic.t`
+`t/04-stream.t`
+`t/08-memory.t`
+`t/11-window.t`
+`t/12-pledge.t`
+`t/21-dcz.t`
+`t/27-mpm.t`
+`t/lib/ZstdTest.pm`
+*  t: wait for the startup line once the port opens
+`t/00-basic.t`
+`t/lib/ZstdTest.pm`
+*  t: read the versions from the build under test
+`t/05-config.t`
+`t/14-target-cblock-size.t`
+`t/15-libzstd-version.t`
+`t/21-dcz.t`
+`t/lib/ZstdTest.pm`
+
+
 ## 1.0.4 _(2026-12-03)_
 
 *  docs: document every directive and dcz

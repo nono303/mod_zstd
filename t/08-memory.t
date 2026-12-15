@@ -9,6 +9,7 @@ use ZstdTest;
 plan skip_all => 'needs /proc' unless -r "/proc/$$/status";
 
 my $s = start_httpd(
+    one_child => 1,
     conf => <<'CONF',
 SetOutputFilter ZSTD_COMPRESS
 ZstdCompressionLevel 1

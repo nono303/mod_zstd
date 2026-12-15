@@ -147,10 +147,12 @@ CONF
 
 # Level 19 for a 40 KB body: the tables fit the body, not the level.
 $s = start_httpd(
+    one_child => 1,
     files => { 'm/40k.html' => gen_text(40_000, 9) },
     conf => "SetOutputFilter ZSTD_COMPRESS\nZstdCompressionLevel 19\nEnableMMAP Off\n",
 );
 my @kids = $s->children;
+die "expected one MPM child, found @kids\n" unless @kids == 1;
 my ($before) = ZstdTest::read_file("/proc/$kids[0]/status") =~ /^VmHWM:\s+(\d+) kB/m;
 $r = $s->get('/m/40k.html', headers => ['Accept-Encoding: zstd']);
 is(zstd_decode($r->{body}), gen_text(40_000, 9), 'level 19, 40 KB in 8000-byte buckets decodes');

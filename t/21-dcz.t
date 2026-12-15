@@ -421,7 +421,7 @@ my ($mem_file, $mem_hex, $mem_ad) = dictionary('mem', gen_text(1 << 20, 75));
 my $mem_body = gen_text(20_000, 76);
 sub dcz_frame_at {
     my ($level, %opt) = @_;
-    my $m = start_httpd(files => { 'mem.html' => $mem_body }, env => $opt{env},
+    my $m = start_httpd(one_child => 1, files => { 'mem.html' => $mem_body }, env => $opt{env},
                         conf => "ZstdDczDictionary $mem_file\nSetOutputFilter ZSTD_COMPRESS\n"
                               . "ZstdCompressionLevel $level\n");
     $m->get('/mem.html');

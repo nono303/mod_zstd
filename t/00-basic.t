@@ -90,7 +90,8 @@ is($r->header('Content-Encoding'), 'zstd', 'HEAD: Content-Encoding');
 $r = $s->stream_get('/index.html', method => 'HEAD', headers => ['Accept-Encoding: zstd']);
 is($r->{code} . ' ' . length($r->{raw}), '200 0', 'HEAD: no body on the wire');
 
-# The port opens 0.5 s before mod_zstd logs its startup line here.
+# The port opens 0.5 s before mod_zstd logs its startup line here, and
+# prefork starts its children 0.1 s apart.
 SKIP: {
     my $apxs = $ENV{ZT_APXS} || dirname($ENV{ZT_HTTPD}) . '/apxs';
     skip 'no apxs', 3 unless -x $apxs;
@@ -99,6 +100,7 @@ SKIP: {
 #include <stdlib.h>
 #include "httpd.h"
 #include "http_config.h"
+#include "ap_mpm.h"
 #include "apr_time.h"
 
 static int slow_pre_config(apr_pool_t *p, apr_pool_t *plog, apr_pool_t *ptemp)
@@ -118,9 +120,19 @@ static int slow_post_config(apr_pool_t *p, apr_pool_t *plog, apr_pool_t *ptemp,
     return OK;
 }
 
+static void slow_child_status(server_rec *s, pid_t pid, ap_generation_t gen,
+                              int slot, mpm_child_status state)
+{
+    (void)s; (void)pid; (void)gen; (void)slot;
+    if (state == MPM_CHILD_STARTED) {
+        apr_sleep(apr_time_from_msec(100));
+    }
+}
+
 static void slow_hooks(apr_pool_t *p)
 {
     (void)p;
+    ap_hook_child_status(slow_child_status, NULL, NULL, APR_HOOK_MIDDLE);
     ap_hook_pre_config(slow_pre_config, NULL, NULL, APR_HOOK_REALLY_FIRST);
     ap_hook_post_config(slow_post_config, NULL, NULL, APR_HOOK_REALLY_FIRST);
 }
@@ -134,7 +146,7 @@ C
     my $slow = eval { start_httpd(conf => "LoadModule zt_slow_module $dir/.libs/mod_zt_slow.so\n") };
     ok($slow, 'start_httpd waits for the startup line') or diag($@);
     my @kids = $slow ? $slow->children : ();
-    is(scalar(@kids), 1, 'children waits for the first child');
+    is(scalar(@kids), $slow && $slow->mpm eq 'prefork' ? 8 : 1, 'children waits for every MPM child');
 
     # Another socket holds the port. httpd fails to bind it 0.5 s after it
     # starts, and exits while start_httpd is reading the log.

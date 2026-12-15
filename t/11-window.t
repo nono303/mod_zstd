@@ -17,6 +17,7 @@ CGI
 
 for my $level (20, 21, 22) {
     my $s = start_httpd(
+        one_child => 1,
         files => { 'body.txt' => $body },
         scripts => \%scripts,
         conf => "SetOutputFilter ZSTD_COMPRESS\nZstdCompressionLevel $level\n",
@@ -24,6 +25,7 @@ for my $level (20, 21, 22) {
     my $before;
     if ($level == 22) {
         my @kids = $s->children;
+        die "expected one MPM child, found @kids\n" unless @kids == 1;
         ($before) = ZstdTest::read_file("/proc/$kids[0]/status") =~ /^VmHWM:\s+(\d+) kB/m;
     }
     my $r = $s->get('/body.cgi', headers => ['Accept-Encoding: zstd']);

@@ -4,6 +4,9 @@ use strict;
 use warnings;
 
 use Test::More;
+use File::Basename qw(dirname);
+use File::Temp qw(tempdir);
+use IO::Socket::INET;
 use ZstdTest;
 
 my $text = gen_text(100_000);
@@ -86,5 +89,73 @@ is($r->{code}, 200, 'HEAD: status 200');
 is($r->header('Content-Encoding'), 'zstd', 'HEAD: Content-Encoding');
 $r = $s->stream_get('/index.html', method => 'HEAD', headers => ['Accept-Encoding: zstd']);
 is($r->{code} . ' ' . length($r->{raw}), '200 0', 'HEAD: no body on the wire');
+
+# The port opens 0.5 s before mod_zstd logs its startup line here.
+SKIP: {
+    my $apxs = $ENV{ZT_APXS} || dirname($ENV{ZT_HTTPD}) . '/apxs';
+    skip 'no apxs', 3 unless -x $apxs;
+    my $dir = tempdir('slow-XXXXXXXX', DIR => $ENV{ZT_TMP} || File::Spec->tmpdir, CLEANUP => 1);
+    write_file("$dir/mod_zt_slow.c", <<'C');
+#include <stdlib.h>
+#include "httpd.h"
+#include "http_config.h"
+#include "apr_time.h"
+
+static int slow_pre_config(apr_pool_t *p, apr_pool_t *plog, apr_pool_t *ptemp)
+{
+    (void)p; (void)plog; (void)ptemp;
+    if (getenv("ZT_SLOW_PRE_CONFIG")) {
+        apr_sleep(apr_time_from_msec(500));
+    }
+    return OK;
+}
+
+static int slow_post_config(apr_pool_t *p, apr_pool_t *plog, apr_pool_t *ptemp,
+                            server_rec *s)
+{
+    (void)p; (void)plog; (void)ptemp; (void)s;
+    apr_sleep(apr_time_from_msec(500));
+    return OK;
+}
+
+static void slow_hooks(apr_pool_t *p)
+{
+    (void)p;
+    ap_hook_pre_config(slow_pre_config, NULL, NULL, APR_HOOK_REALLY_FIRST);
+    ap_hook_post_config(slow_post_config, NULL, NULL, APR_HOOK_REALLY_FIRST);
+}
+
+module AP_MODULE_DECLARE_DATA zt_slow_module = {
+    STANDARD20_MODULE_STUFF, NULL, NULL, NULL, NULL, NULL, slow_hooks
+};
+C
+    system("cd '$dir' && '$apxs' -c mod_zt_slow.c > build.log 2>&1") == 0
+        or die "apxs failed:\n" . read_file("$dir/build.log");
+    my $slow = eval { start_httpd(conf => "LoadModule zt_slow_module $dir/.libs/mod_zt_slow.so\n") };
+    ok($slow, 'start_httpd waits for the startup line') or diag($@);
+    my @kids = $slow ? $slow->children : ();
+    is(scalar(@kids), 1, 'children waits for the first child');
+
+    # Another socket holds the port. httpd fails to bind it 0.5 s after it
+    # starts, and exits while start_httpd is reading the log.
+    my $busy = IO::Socket::INET->new(Listen => 5, LocalAddr => '127.0.0.1', LocalPort => 0,
+                                     Proto => 'tcp') or die "listen: $!";
+    my ($free, $read) = (\&ZstdTest::_free_port, \&ZstdTest::read_file);
+    my ($port, $late) = ($busy->sockport, 1);
+    no warnings 'redefine';
+    local *ZstdTest::_free_port = sub { my $p = $port || $free->(); $port = 0; return $p };
+    local *ZstdTest::read_file = sub {
+        my $log = $read->(@_);
+        if ($late && $_[0] =~ m{/logs/(?:error_log|stderr)$}) {
+            $late = 0;
+            sleep(2);
+        }
+        return $log;
+    };
+    my $srv = eval { start_httpd(conf => "LoadModule zt_slow_module $dir/.libs/mod_zt_slow.so\n",
+                                 env => { ZT_SLOW_PRE_CONFIG => 1 }) };
+    ok($srv && $srv->port != $busy->sockport, 'start_httpd tries another port when httpd exits on one in use')
+        or diag($@);
+}
 
 done_testing();

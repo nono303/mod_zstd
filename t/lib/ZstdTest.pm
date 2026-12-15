@@ -212,9 +212,17 @@ sub start_httpd {
             }
             sleep(0.05);
         }
-        my $log = (-e "$root/logs/error_log" ? read_file("$root/logs/error_log") : '')
-                . (-e "$root/logs/stderr" ? read_file("$root/logs/stderr") : '');
-        if ($up && $log =~ /mod_zstd cl:/) {
+        my $log;
+        while (1) {
+            if ($up && waitpid($pid, WNOHANG) == $pid) {
+                $pid = 0;
+            }
+            $log = (-e "$root/logs/error_log" ? read_file("$root/logs/error_log") : '')
+                 . (-e "$root/logs/stderr" ? read_file("$root/logs/stderr") : '');
+            last if !$up || !$pid || $log =~ /mod_zstd cl:/ || time > $deadline;
+            sleep(0.05);
+        }
+        if ($up && $pid && $log =~ /mod_zstd cl:/) {
             $self->{pid} = $pid;
             $self->{port} = $port;
             push @servers, $self;
@@ -361,19 +369,25 @@ sub access_log {
     return @lines;
 }
 
-# The pids of the MPM child processes (those with more than one thread).
+# The pids of the MPM child processes (those with more than one thread),
+# waiting up to 10 s for the first one.
 sub children {
     my ($self) = @_;
+    my $deadline = time + 10;
     my @kids;
-    for my $stat (glob('/proc/[0-9]*/stat')) {
-        open(my $fh, '<', $stat) or next;
-        my $line = <$fh>;
-        close($fh);
-        next unless defined $line && $line =~ /^(\d+) \(.*\) \S (\d+) /;
-        next unless $2 == $self->{pid};
-        my $pid = $1;
-        my @tasks = glob("/proc/$pid/task/*");
-        push @kids, $pid if @tasks > 1;
+    while (1) {
+        for my $stat (glob('/proc/[0-9]*/stat')) {
+            open(my $fh, '<', $stat) or next;
+            my $line = <$fh>;
+            close($fh);
+            next unless defined $line && $line =~ /^(\d+) \(.*\) \S (\d+) /;
+            next unless $2 == $self->{pid};
+            my $pid = $1;
+            my @tasks = glob("/proc/$pid/task/*");
+            push @kids, $pid if @tasks > 1;
+        }
+        last if @kids || time > $deadline;
+        sleep(0.05);
     }
     return @kids;
 }

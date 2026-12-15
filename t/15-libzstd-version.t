@@ -41,12 +41,13 @@ for my $v ([$major, $minor - 1, 9], [$major, $minor + 1, 0], [$major + 1, $minor
          "loaded libzstd $loaded: message");
 }
 
+my $version = ZstdTest::module_version();
 for my $v ([$major, $minor, 0], [$major, $minor, 99]) {
     my $loaded = join('.', @$v);
     my $s = start_httpd(env => { LD_PRELOAD => shim($v) },
                         files => { 'f.html' => gen_text(5000) },
                         conf => "SetOutputFilter ZSTD_COMPRESS\n");
-    like($s->error_log, qr/mod_zstd cl:15, wk:\d+ \(v1\.0\.3, zstd \Q$loaded\E\)/,
+    like($s->error_log, qr/mod_zstd cl:15, wk:\d+ \(v\Q$version\E, zstd \Q$loaded\E\)/,
          "loaded libzstd $loaded: starts");
     my $r = $s->get('/f.html', headers => ['Accept-Encoding: zstd']);
     is(zstd_decode($r->{body}), gen_text(5000), "loaded libzstd $loaded: compresses");

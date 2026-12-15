@@ -54,6 +54,13 @@ sub read_file {
     return defined $data ? $data : '';
 }
 
+# The MOD_ZSTD_VERSION of the module under test.
+sub module_version {
+    my ($v) = read_file($ENV{ZT_MOD_ZSTD}) =~ m{mod_zstd/(\d+\.\d+\.\d+)\0};
+    die "ZstdTest: no mod_zstd version in $ENV{ZT_MOD_ZSTD}\n" unless defined $v;
+    return $v;
+}
+
 # Deterministic text that compresses about as well as prose.
 sub gen_text {
     my ($len, $seed) = @_;

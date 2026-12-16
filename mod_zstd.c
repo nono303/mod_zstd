@@ -114,6 +114,7 @@ static void *create_dir_config(apr_pool_t *p, char *dir) {
 
     dconf->min_length = -1;
     dconf->target_cblock_size = -1;
+    dconf->first_block_size = -1;
     dconf->static_mode = -1;
     dconf->dcz = -1;
     dconf->dcz_offer = -1;
@@ -131,6 +132,9 @@ static void *merge_dir_config(apr_pool_t *p, void *basev, void *addv) {
     dconf->target_cblock_size = add->target_cblock_size >= 0
                                 ? add->target_cblock_size
                                 : base->target_cblock_size;
+    dconf->first_block_size = add->first_block_size >= 0
+                              ? add->first_block_size
+                              : base->first_block_size;
     dconf->static_mode = add->static_mode >= 0 ? add->static_mode
                                                : base->static_mode;
     dconf->dcz = add->dcz >= 0 ? add->dcz : base->dcz;
@@ -195,6 +199,24 @@ static const char *set_target_cblock_size(cmd_parms *cmd, void *dconfv,
 #endif
 
     dconf->target_cblock_size = (int) val;
+    return NULL;
+}
+
+static const char *set_first_block_size(cmd_parms *cmd, void *dconfv,
+                                        const char *arg) {
+
+    zstd_dir_config_t *dconf = dconfv;
+    apr_off_t val;
+    char *end;
+
+    (void)cmd;
+
+    if (apr_strtoff(&val, arg, &end, 10) != APR_SUCCESS || end == arg
+        || *end != '\0' || val < 0 || val > ZSTD_BLOCKSIZE_MAX) {
+        return "ZstdFirstBlockSize must be 0 or between 1 and 131072";
+    }
+
+    dconf->first_block_size = (int) val;
     return NULL;
 }
 
@@ -979,6 +1001,9 @@ static zstd_ctx_t *create_ctx(zstd_server_config_t* conf,
     ctx->buffer = apr_palloc(pool, ctx->buffer_size);
     ctx->total_in = 0;
     ctx->total_out = 0;
+    if (dconf->first_block_size > 0) {
+        ctx->first_block = dconf->first_block_size;
+    }
 
     if (dcz) {
         APR_BRIGADE_INSERT_TAIL(ctx->bb, apr_bucket_immortal_create(
@@ -1775,6 +1800,42 @@ static apr_status_t compress_filter(ap_filter_t *f, apr_bucket_brigade *bb) {
                 && APR_BUCKET_IS_EOS(APR_BUCKET_NEXT(e))) {
                 mode = ZSTD_e_end;
             }
+
+            if (ctx->first_block > 0
+                && ctx->total_in + (apr_off_t) len > ctx->first_block
+                && !(ctx->length >= 0
+                     && (ctx->length - ctx->total_in < (apr_off_t) len
+                         || (mode == ZSTD_e_end
+                             && ctx->length - ctx->total_in
+                                != (apr_off_t) len)))) {
+                apr_size_t head = (apr_size_t) (ctx->first_block
+                                                - ctx->total_in);
+
+                ctx->first_block = 0;
+                if (mode == ZSTD_e_end && ctx->length < 0
+                    && ctx->total_in == 0) {
+                    (void)ZSTD_CCtx_setPledgedSrcSize(ctx->cctx, len);
+                }
+                rv = process_bucket(ctx, ZSTD_e_continue, data, head, f);
+                if (rv == APR_SUCCESS) {
+                    rv = process_bucket(ctx, ZSTD_e_flush, NULL, 0, f);
+                }
+                if (rv != APR_SUCCESS) {
+                    fail_ctx(ctx, f);
+                    return rv;
+                }
+                emit_output(ctx);
+                APR_BRIGADE_INSERT_TAIL(ctx->bb,
+                    apr_bucket_flush_create(f->c->bucket_alloc));
+                rv = ap_pass_brigade(f->next, ctx->bb);
+                apr_brigade_cleanup(ctx->bb);
+                if (rv != APR_SUCCESS) {
+                    fail_ctx(ctx, f);
+                    return rv;
+                }
+                data += head;
+                len -= head;
+            }
             if (len > 0 || mode == ZSTD_e_end) {
                 rv = process_bucket(ctx, mode, data, len, f);
                 if (rv != APR_SUCCESS) {
@@ -2383,6 +2444,10 @@ static const command_rec cmds[] = {
                   NULL, RSRC_CONF | ACCESS_CONF,
                   "Target size in bytes of each compressed block, so a client "
                   "can decode sooner; 0 (default) leaves it to libzstd"),
+    AP_INIT_TAKE1("ZstdFirstBlockSize", set_first_block_size,
+                  NULL, RSRC_CONF | ACCESS_CONF,
+                  "Bytes of input that end the first block, so a client can "
+                  "decode the start of the body sooner; 0 (default) is off"),
     AP_INIT_TAKE1("ZstdStatic", set_static,
                   NULL, OR_FILEINFO,
                   "Send FILE.zst for FILE: 'Off' (default), 'On' for clients "

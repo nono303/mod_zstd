@@ -162,6 +162,18 @@ Makes libzstd cut its output into blocks of about this size. A client decodes a 
 
 0 leaves the block size to libzstd and loads with any libzstd. Any other value needs a mod_zstd built against libzstd 1.5.6 or newer, and it must lie within the range that the loaded libzstd reports, 1340 to 131072 with libzstd 1.5.7. Otherwise the configuration does not load.
 
+### ZstdFirstBlockSize
+
+- Syntax: `ZstdFirstBlockSize bytes`
+- Default: `ZstdFirstBlockSize 0`
+- Context: server config, virtual host, directory
+
+Ends the first zstd block after this many bytes of the body and sends that block to the client before mod_zstd compresses the rest. A client decodes a block only once all of it has arrived, and a zstd block can hold up to 128 KiB. With 4096, a browser can read the head of a large page, and start loading its CSS and scripts, while the server still compresses the rest.
+
+The block ends only when more of the body follows, so a body of this size or smaller gets the same output as with 0. The directive applies to zstd and dcz responses, with or without Content-Length, and not to the files ZstdStatic sends. Unlike ZstdTargetCBlockSize, it sets the size of the first block only and works with any libzstd.
+
+0 turns it off. Other values go from 1 to 131072, and `apachectl -t` refuses anything else. It helps most on large pages at high levels, where compressing the body takes longest. The extra block adds 5 to 86 bytes to an HTML page of 30 to 50 KB. A response that gets the extra block goes out without a Content-Length.
+
 ### ZstdContextCache
 
 - Syntax: `ZstdContextCache contexts`

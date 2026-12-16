@@ -128,6 +128,7 @@ typedef struct zstd_server_config_t {
 typedef struct zstd_dir_config_t {
     apr_off_t min_length;
     int target_cblock_size;
+    int first_block_size;
     int static_mode;
     int dcz;
     int dcz_offer;
@@ -175,6 +176,8 @@ typedef struct zstd_ctx_t {
     apr_off_t length;
     apr_off_t total_in;
     apr_off_t total_out;
+    /* ZstdFirstBlockSize, or 0 once its flush is done */
+    apr_off_t first_block;
     int ended;
     int failed;
     int broken;

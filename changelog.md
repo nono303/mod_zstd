@@ -3,6 +3,12 @@
 
 ## 1.0.5 _(2026-12-15)_
 
+*  filter: add ZstdFirstBlockSize
+`README.md`
+`docs/mod_zstd.xml`
+`mod_zstd.c`
+`mod_zstd.h`
+`t/28-first-block.t`
 *  filter: add ZstdContextCache
 `README.md`
 `docs/mod_zstd.xml`

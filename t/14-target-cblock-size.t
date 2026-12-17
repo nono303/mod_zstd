@@ -71,10 +71,11 @@ for my $bad ('100', '200000', 'abc', '-1') {
 
 SKIP: {
     skip 'no C compiler for the libzstd stand-in', 5 unless system('cc --version >/dev/null 2>&1') == 0;
-    # A stand-in for a libzstd 1.5.5 loaded at run time, which does not
-    # know ZSTD_c_targetCBlockSize (130).
+    # A stand-in for a libzstd of the built major.minor that does not know
+    # ZSTD_c_targetCBlockSize (130), as 1.5.5 and older do not.
+    my $v = sprintf('%d.%d.0', int($built / 10000), int($built / 100) % 100);
     my $dir = tempdir('shim-XXXXXXXX', DIR => $ENV{ZT_TMP} || File::Spec->tmpdir, CLEANUP => 1);
-    write_file("$dir/shim.c", <<'C');
+    write_file("$dir/shim.c", sprintf(<<'C', $v, int($built / 100) * 100));
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <stddef.h>
@@ -84,14 +85,14 @@ bounds_t ZSTD_cParam_getBounds(int param) {
     bounds_t unsupported = { (size_t) -40, 0, 0 };
     return param == 130 ? unsupported : real(param);
 }
-const char *ZSTD_versionString(void) { return "1.5.5"; }
-unsigned ZSTD_versionNumber(void) { return 10505; }
+const char *ZSTD_versionString(void) { return "%s"; }
+unsigned ZSTD_versionNumber(void) { return %d; }
 C
     system("cc -shared -fPIC -o $dir/shim.so $dir/shim.c -ldl") == 0 or die "shim build failed";
     my ($rc, $out) = config_test(conf => "ZstdTargetCBlockSize 4096\n",
                                  env => { LD_PRELOAD => "$dir/shim.so" });
     isnt($rc, 0, 'loaded libzstd without the parameter: rejected');
-    like($out, qr/The loaded libzstd 1\.5\.5 does not support ZstdTargetCBlockSize/,
+    like($out, qr/The loaded libzstd \Q$v\E does not support ZstdTargetCBlockSize/,
          'loaded libzstd without the parameter: message');
     ($rc, $out) = config_test(conf => "ZstdTargetCBlockSize 0\n",
                               env => { LD_PRELOAD => "$dir/shim.so" });

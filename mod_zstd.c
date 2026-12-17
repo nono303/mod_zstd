@@ -22,6 +22,7 @@
 #include "apr_base64.h"
 #include "apr_lib.h"
 #include "apr_strings.h"
+#include "apr_thread_mutex.h"
 #include "util_md5.h"
 
 #define ZSTD_STATIC_LINKING_ONLY
@@ -33,11 +34,14 @@
 #include <windows.h>
 #else
 #include <errno.h>
+#include <signal.h>
 #include <stdlib.h>
 #include <unistd.h>
 #endif
 
 module AP_MODULE_DECLARE_DATA zstd_module;
+
+static zstd_ctx_cache_t *ctx_cache;
 
 static void *create_server_config(apr_pool_t *p, server_rec *s) {
 
@@ -110,6 +114,7 @@ static void *create_dir_config(apr_pool_t *p, char *dir) {
 
     dconf->min_length = -1;
     dconf->target_cblock_size = -1;
+    dconf->first_block_size = -1;
     dconf->static_mode = -1;
     dconf->dcz = -1;
     dconf->dcz_offer = -1;
@@ -127,6 +132,9 @@ static void *merge_dir_config(apr_pool_t *p, void *basev, void *addv) {
     dconf->target_cblock_size = add->target_cblock_size >= 0
                                 ? add->target_cblock_size
                                 : base->target_cblock_size;
+    dconf->first_block_size = add->first_block_size >= 0
+                              ? add->first_block_size
+                              : base->first_block_size;
     dconf->static_mode = add->static_mode >= 0 ? add->static_mode
                                                : base->static_mode;
     dconf->dcz = add->dcz >= 0 ? add->dcz : base->dcz;
@@ -191,6 +199,24 @@ static const char *set_target_cblock_size(cmd_parms *cmd, void *dconfv,
 #endif
 
     dconf->target_cblock_size = (int) val;
+    return NULL;
+}
+
+static const char *set_first_block_size(cmd_parms *cmd, void *dconfv,
+                                        const char *arg) {
+
+    zstd_dir_config_t *dconf = dconfv;
+    apr_off_t val;
+    char *end;
+
+    (void)cmd;
+
+    if (apr_strtoff(&val, arg, &end, 10) != APR_SUCCESS || end == arg
+        || *end != '\0' || val < 0 || val > ZSTD_BLOCKSIZE_MAX) {
+        return "ZstdFirstBlockSize must be 0 or between 1 and 131072";
+    }
+
+    dconf->first_block_size = (int) val;
     return NULL;
 }
 
@@ -699,6 +725,35 @@ static const char *set_compression_level(cmd_parms *cmd, void *dummy,
     return NULL;
 }
 
+static const char *set_context_cache(cmd_parms *cmd, void *dummy,
+                                     const char *arg) {
+
+    zstd_server_config_t *conf =
+        ap_get_module_config(cmd->server->module_config, &zstd_module);
+    const char *err = ap_check_cmd_context(cmd, GLOBAL_ONLY);
+    const char *p = arg;
+    apr_size_t val = 0;
+
+    (void)dummy;
+
+    if (err) {
+        return err;
+    }
+
+    do {
+        if (!apr_isdigit(*p)
+            || val > (APR_SIZE_MAX - (apr_size_t) (*p - '0')) / 10) {
+            return apr_psprintf(cmd->pool, "ZstdContextCache must be a "
+                                "number of contexts, 0 or more, not '%s'",
+                                arg);
+        }
+        val = val * 10 + (apr_size_t) (*p - '0');
+    } while (*++p != '\0');
+
+    conf->context_cache = val;
+    return NULL;
+}
+
 static const char *set_etag_mode(cmd_parms *cmd, void *dummy,
                                  const char *arg) {
 
@@ -721,9 +776,87 @@ static const char *set_etag_mode(cmd_parms *cmd, void *dummy,
     return NULL;
 }
 
+static ZSTD_CCtx *borrow_cctx(zstd_ctx_cache_t *cache, request_rec *r) {
+
+    zstd_idle_ctx_t *idle;
+    ZSTD_CCtx *cctx;
+    apr_size_t size, count = 0;
+
+#if APR_HAS_THREADS
+    apr_thread_mutex_lock(cache->mutex);
+#endif
+    idle = cache->idle;
+    if (idle) {
+        cache->idle = idle->next;
+        count = --cache->count;
+    }
+#if APR_HAS_THREADS
+    apr_thread_mutex_unlock(cache->mutex);
+#endif
+
+    if (!idle) {
+        return ZSTD_createCCtx();
+    }
+
+    cctx = idle->cctx;
+    size = idle->size;
+    free(idle);
+    ap_log_rerror(APLOG_MARK, APLOG_TRACE1, 0, r, "ZstdContextCache: "
+                  "reused a context of %" APR_SIZE_T_FMT " bytes, %"
+                  APR_SIZE_T_FMT " idle", size, count);
+    return cctx;
+}
+
+static void return_cctx(ZSTD_CCtx *cctx, request_rec *r) {
+
+    zstd_ctx_cache_t *cache = ctx_cache;
+    zstd_idle_ctx_t *idle = NULL;
+    apr_size_t size, count = 0;
+    size_t rv;
+
+    rv = ZSTD_CCtx_reset(cctx, ZSTD_reset_session_and_parameters);
+    size = ZSTD_sizeof_CCtx(cctx);
+    if (cache && !ZSTD_isError(rv)) {
+        idle = malloc(sizeof(*idle));
+    }
+
+    if (cache) {
+#if APR_HAS_THREADS
+        apr_thread_mutex_lock(cache->mutex);
+#endif
+        count = cache->count;
+        if (idle && count < cache->limit) {
+            idle->next = cache->idle;
+            idle->cctx = cctx;
+            idle->size = size;
+            cache->idle = idle;
+            cache->count = ++count;
+            cctx = NULL;
+        }
+#if APR_HAS_THREADS
+        apr_thread_mutex_unlock(cache->mutex);
+#endif
+    }
+
+    if (cctx) {
+        free(idle);
+        ZSTD_freeCCtx(cctx);
+    }
+    ap_log_rerror(APLOG_MARK, APLOG_TRACE1, 0, r, "ZstdContextCache: %s a "
+                  "context of %" APR_SIZE_T_FMT " bytes, %" APR_SIZE_T_FMT
+                  " idle", cctx ? "freed" : "kept", size, count);
+}
+
 static apr_status_t cleanup_ctx(void *data) {
     zstd_ctx_t *ctx = data;
-    ZSTD_freeCCtx(ctx->cctx);
+    if (!ctx->cctx) {
+        return APR_SUCCESS;
+    }
+    if (ctx->cached) {
+        return_cctx(ctx->cctx, ctx->r);
+    } else {
+        ZSTD_freeCCtx(ctx->cctx);
+    }
     ctx->cctx = NULL;
     return APR_SUCCESS;
 }
@@ -736,10 +869,13 @@ static zstd_ctx_t *create_ctx(zstd_server_config_t* conf,
                               apr_off_t length,
                               zstd_dcz_cdict_t *dcz) {
 
+    zstd_ctx_cache_t *cache = ctx_cache;
     size_t rvsp;
 
     zstd_ctx_t *ctx = apr_pcalloc(pool, sizeof(*ctx));
-    ctx->cctx = ZSTD_createCCtx();
+    ctx->r = r;
+    ctx->cached = length < 0 && cache != NULL;
+    ctx->cctx = ctx->cached ? borrow_cctx(cache, r) : ZSTD_createCCtx();
     if (ctx->cctx == NULL) {
         ap_log_rerror(APLOG_MARK, APLOG_ERR, 0, r, APLOGNO(30309)
                       "[CREATE_CTX] ZSTD_createCCtx() failed");
@@ -775,7 +911,7 @@ static zstd_ctx_t *create_ctx(zstd_server_config_t* conf,
                           "[CREATE_CTX] capping level %d: %s",
                           conf->compression_level,
                           ZSTD_getErrorName(rvsp));
-            ZSTD_freeCCtx(ctx->cctx);
+            cleanup_ctx(ctx);
             return NULL;
         }
     }
@@ -790,7 +926,7 @@ static zstd_ctx_t *create_ctx(zstd_server_config_t* conf,
         if (ZSTD_isError(rvsp)) {
             ap_log_rerror(APLOG_MARK, APLOG_ERR, 0, r, APLOGNO(30331)
                           "[CREATE_CTX] dcz: %s", ZSTD_getErrorName(rvsp));
-            ZSTD_freeCCtx(ctx->cctx);
+            cleanup_ctx(ctx);
             return NULL;
         }
     }
@@ -815,7 +951,7 @@ static zstd_ctx_t *create_ctx(zstd_server_config_t* conf,
                           "[CREATE_CTX] ZSTD_c_targetCBlockSize(%d): %s",
                           dconf->target_cblock_size,
                           ZSTD_getErrorName(rvsp));
-            ZSTD_freeCCtx(ctx->cctx);
+            cleanup_ctx(ctx);
             return NULL;
         }
     }
@@ -835,7 +971,7 @@ static zstd_ctx_t *create_ctx(zstd_server_config_t* conf,
                           "[CREATE_CTX] ZSTD_CCtx_setPledgedSrcSize(%"
                           APR_OFF_T_FMT "): %s", length,
                           ZSTD_getErrorName(rvsp));
-            ZSTD_freeCCtx(ctx->cctx);
+            cleanup_ctx(ctx);
             return NULL;
         }
     }
@@ -853,7 +989,7 @@ static zstd_ctx_t *create_ctx(zstd_server_config_t* conf,
             ap_log_rerror(APLOG_MARK, APLOG_ERR, 0, r, APLOGNO(30333)
                           "[CREATE_CTX] dcz CDict: %s",
                           ZSTD_getErrorName(rvsp));
-            ZSTD_freeCCtx(ctx->cctx);
+            cleanup_ctx(ctx);
             return NULL;
         }
     }
@@ -865,6 +1001,9 @@ static zstd_ctx_t *create_ctx(zstd_server_config_t* conf,
     ctx->buffer = apr_palloc(pool, ctx->buffer_size);
     ctx->total_in = 0;
     ctx->total_out = 0;
+    if (dconf->first_block_size > 0) {
+        ctx->first_block = dconf->first_block_size;
+    }
 
     if (dcz) {
         APR_BRIGADE_INSERT_TAIL(ctx->bb, apr_bucket_immortal_create(
@@ -948,11 +1087,37 @@ static apr_status_t process_bucket(zstd_ctx_t *ctx,
         ZSTD_outBuffer output = { ctx->buffer, ctx->buffer_size,
                                   ctx->out_pos };
         size_t in_pos = input.pos;
+#ifndef _WIN32
+        sigset_t block, old;
+
+        /* libzstd starts its worker threads in ZSTD_compressStream2, and
+         * they inherit this thread's signal mask. With it blocked they never
+         * take a signal sent to the process, such as the SIGTERM whose
+         * prefork handler destroys the child's pool on the thread that gets
+         * it.
+         */
+        if (ctx->workers > 0) {
+            sigfillset(&block);
+            sigdelset(&block, SIGSEGV);
+            sigdelset(&block, SIGBUS);
+            sigdelset(&block, SIGFPE);
+            sigdelset(&block, SIGILL);
+            sigdelset(&block, SIGABRT);
+            sigdelset(&block, SIGSYS);
+            sigdelset(&block, SIGTRAP);
+            pthread_sigmask(SIG_BLOCK, &block, &old);
+        }
+#endif
 
         /*
          * https://facebook.github.io/zstd/zstd_manual.html#Chapter8
          */
         remaining = ZSTD_compressStream2(ctx->cctx, &output, &input, mode);
+#ifndef _WIN32
+        if (ctx->workers > 0) {
+            pthread_sigmask(SIG_SETMASK, &old, NULL);
+        }
+#endif
         if (ZSTD_isError(remaining)) {
             ap_log_rerror(APLOG_MARK, APLOG_ERR, 0, f->r, APLOGNO(30305)
                 "Error while processing bucket: %s",
@@ -1635,6 +1800,42 @@ static apr_status_t compress_filter(ap_filter_t *f, apr_bucket_brigade *bb) {
                 && APR_BUCKET_IS_EOS(APR_BUCKET_NEXT(e))) {
                 mode = ZSTD_e_end;
             }
+
+            if (ctx->first_block > 0
+                && ctx->total_in + (apr_off_t) len > ctx->first_block
+                && !(ctx->length >= 0
+                     && (ctx->length - ctx->total_in < (apr_off_t) len
+                         || (mode == ZSTD_e_end
+                             && ctx->length - ctx->total_in
+                                != (apr_off_t) len)))) {
+                apr_size_t head = (apr_size_t) (ctx->first_block
+                                                - ctx->total_in);
+
+                ctx->first_block = 0;
+                if (mode == ZSTD_e_end && ctx->length < 0
+                    && ctx->total_in == 0) {
+                    (void)ZSTD_CCtx_setPledgedSrcSize(ctx->cctx, len);
+                }
+                rv = process_bucket(ctx, ZSTD_e_continue, data, head, f);
+                if (rv == APR_SUCCESS) {
+                    rv = process_bucket(ctx, ZSTD_e_flush, NULL, 0, f);
+                }
+                if (rv != APR_SUCCESS) {
+                    fail_ctx(ctx, f);
+                    return rv;
+                }
+                emit_output(ctx);
+                APR_BRIGADE_INSERT_TAIL(ctx->bb,
+                    apr_bucket_flush_create(f->c->bucket_alloc));
+                rv = ap_pass_brigade(f->next, ctx->bb);
+                apr_brigade_cleanup(ctx->bb);
+                if (rv != APR_SUCCESS) {
+                    fail_ctx(ctx, f);
+                    return rv;
+                }
+                data += head;
+                len -= head;
+            }
             if (len > 0 || mode == ZSTD_e_end) {
                 rv = process_bucket(ctx, mode, data, len, f);
                 if (rv != APR_SUCCESS) {
@@ -2145,6 +2346,64 @@ static apr_status_t zstd_post_config(
     return OK;
 }
 
+static apr_status_t cleanup_ctx_cache(void *data) {
+
+    zstd_ctx_cache_t *cache = data;
+    zstd_idle_ctx_t *idle, *next;
+
+#if APR_HAS_THREADS
+    /* A prefork child runs this from its SIGTERM handler, which can
+     * interrupt this thread inside the lock. The process exits next.
+     */
+    if (apr_thread_mutex_trylock(cache->mutex) != APR_SUCCESS) {
+        return APR_SUCCESS;
+    }
+#endif
+    idle = cache->idle;
+    cache->idle = NULL;
+    ctx_cache = NULL;
+#if APR_HAS_THREADS
+    apr_thread_mutex_unlock(cache->mutex);
+#endif
+
+    for (; idle; idle = next) {
+        next = idle->next;
+        ZSTD_freeCCtx(idle->cctx);
+        free(idle);
+    }
+    return APR_SUCCESS;
+}
+
+static void zstd_child_init(apr_pool_t *pchild, server_rec *s) {
+
+    zstd_server_config_t *conf =
+        ap_get_module_config(s->module_config, &zstd_module);
+    zstd_ctx_cache_t *cache;
+#if APR_HAS_THREADS
+    apr_status_t rv;
+#endif
+
+    if (conf->context_cache == 0) {
+        return;
+    }
+
+    cache = apr_pcalloc(pchild, sizeof(*cache));
+    cache->limit = conf->context_cache;
+#if APR_HAS_THREADS
+    rv = apr_thread_mutex_create(&cache->mutex, APR_THREAD_MUTEX_DEFAULT,
+                                 pchild);
+    if (rv != APR_SUCCESS) {
+        ap_log_error(APLOG_MARK, APLOG_ERR, rv, s, APLOGNO(30345)
+                     "ZstdContextCache: cannot create the cache mutex, "
+                     "so this child keeps no context");
+        return;
+    }
+#endif
+    apr_pool_cleanup_register(pchild, cache, cleanup_ctx_cache,
+                              apr_pool_cleanup_null);
+    ctx_cache = cache;
+}
+
 static void register_hooks(apr_pool_t *p) {
 
     static const char *const before_cache[] = { "mod_cache.c", NULL };
@@ -2156,6 +2415,7 @@ static void register_hooks(apr_pool_t *p) {
     ap_hook_pre_config(zstd_pre_config, NULL, NULL, APR_HOOK_MIDDLE);
     ap_hook_check_config(zstd_check_config, NULL, NULL, APR_HOOK_MIDDLE);
     ap_hook_post_config(zstd_post_config, NULL, NULL, APR_HOOK_LAST);
+    ap_hook_child_init(zstd_child_init, NULL, NULL, APR_HOOK_MIDDLE);
     /* After every other handler, before the default handler. */
     ap_hook_handler(zstd_static_handler, NULL, NULL,
                     APR_HOOK_REALLY_LAST - 1);
@@ -2172,6 +2432,10 @@ static const command_rec cmds[] = {
                   NULL, RSRC_CONF,
                   "Compression level between min and max (higher level means "
                   "better compression but slower)"),
+    AP_INIT_TAKE1("ZstdContextCache", set_context_cache,
+                  NULL, RSRC_CONF,
+                  "Idle compression contexts a child process keeps for "
+                  "responses without Content-Length (default 0, none)"),
     AP_INIT_TAKE1("ZstdMinLength", set_min_length,
                   NULL, RSRC_CONF | ACCESS_CONF,
                   "Responses whose Content-Length is below this number of "
@@ -2180,6 +2444,10 @@ static const command_rec cmds[] = {
                   NULL, RSRC_CONF | ACCESS_CONF,
                   "Target size in bytes of each compressed block, so a client "
                   "can decode sooner; 0 (default) leaves it to libzstd"),
+    AP_INIT_TAKE1("ZstdFirstBlockSize", set_first_block_size,
+                  NULL, RSRC_CONF | ACCESS_CONF,
+                  "Bytes of input that end the first block, so a client can "
+                  "decode the start of the body sooner; 0 (default) is off"),
     AP_INIT_TAKE1("ZstdStatic", set_static,
                   NULL, OR_FILEINFO,
                   "Send FILE.zst for FILE: 'Off' (default), 'On' for clients "

@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-#define MOD_ZSTD_VERSION "1.0.4"
+#define MOD_ZSTD_VERSION "1.0.5"
 
 #define ZSTD_DEFAULT_COMPRESSION_LEVEL 15
 
@@ -121,12 +121,14 @@ typedef struct zstd_server_config_t {
     const char *dcz_uri;
     zstd_dcz_cdict_t *dcz_cdict;
     const char *dcz_link;
+    apr_size_t context_cache;
 } zstd_server_config_t;
 
 /* -1 in a field means not set here */
 typedef struct zstd_dir_config_t {
     apr_off_t min_length;
     int target_cblock_size;
+    int first_block_size;
     int static_mode;
     int dcz;
     int dcz_offer;
@@ -147,8 +149,25 @@ typedef struct zstd_accept_t {
     int gzip;
 } zstd_accept_t;
 
+typedef struct zstd_idle_ctx_t {
+    struct zstd_idle_ctx_t *next;
+    ZSTD_CCtx *cctx;
+    apr_size_t size;
+} zstd_idle_ctx_t;
+
+typedef struct zstd_ctx_cache_t {
+#if APR_HAS_THREADS
+    apr_thread_mutex_t *mutex;
+#endif
+    zstd_idle_ctx_t *idle;
+    apr_size_t count;
+    apr_size_t limit;
+} zstd_ctx_cache_t;
+
 typedef struct zstd_ctx_t {
     ZSTD_CCtx *cctx;
+    request_rec *r;
+    int cached;
     int workers;
     apr_bucket_brigade *bb;
     char *buffer;
@@ -157,6 +176,8 @@ typedef struct zstd_ctx_t {
     apr_off_t length;
     apr_off_t total_in;
     apr_off_t total_out;
+    /* ZstdFirstBlockSize, or 0 once its flush is done */
+    apr_off_t first_block;
     int ended;
     int failed;
     int broken;

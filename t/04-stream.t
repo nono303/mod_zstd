@@ -70,6 +70,7 @@ print substr($page, $n);
 CGI
 $s = start_httpd(
     h2c => 1,
+    mpm => h2c_mpm(),
     modules => ['deflate'],
     files => { 'page.txt' => $page },
     scripts => { 'page.cgi' => $writer },
